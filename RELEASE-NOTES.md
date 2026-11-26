@@ -7,6 +7,92 @@ Changes that ask something of you, newest first. Everything else is in the commi
 is for the things you would want to know before or just after pulling. Each section is dated by
 the day it reached `main`. From 0.16.0 on, a release also carries a version and a `vX.Y.Z` tag.
 
+## 0.17.0 — 2026-11-26 — `qq search` in under a second, store files closed to other accounts, config refusals that say why
+
+### What changed
+
+- **`qq search` reads a binary vector store, in under a second.** The embedding cache was one JSON object of every vector
+  (`embeddings.<identity>.json`, 750 MB on a 35,000-chunk corpus), parsed twice and scored in pure
+  Python on every `qq search`: 14 to 49 seconds a call. It is now `embeddings.<identity>.vec`
+  beside it, a float32 matrix that is memory-mapped rather than parsed, about a fifth of the size.
+  Measured on that corpus, a warm `qq search` went from 14.3 s to 0.7 s.
+- **A search writes the cache only when something changed**: a chunk embedded, or a vector
+  reaped. Before, every search rewrote the orphan-ages sidecar, and a search that followed a
+  concurrent build, or whose new vectors a checkpoint had already saved, rewrote the whole cache.
+- **numpy is optional, and makes it fast.** With numpy importable, `qq search` scores the store
+  with one matrix-vector product. Without it, the core stays stdlib-only, as before: the store is
+  read through `mmap`, and scored by the same pure-Python cosine, with the same ranking (3.5 s on
+  that corpus).
+- **Store files are closed to other accounts.** Every HEAD, `INDEX.md` and journal write now sets
+  the file's mode before its first byte: no store file is readable by other accounts, and a
+  topic on the `QQ_REDACT_FILE` list (its HEAD and its journal snapshots), `.git` and the write
+  lock are owner-only (0600). Before, a write kept whatever mode the file had and the umask gave,
+  so under a umask of 0002 another local account could read every HEAD, and a withheld topic's
+  text out of `.git/objects`. `qq init` now sets `core.sharedRepository=0600` (unless already
+  set) and installs its hooks at 0700. The new verb **`qq modes`** lists every store file whose
+  mode breaks the rule and exits 1 if there is any.
+- **A configuration value qq refuses is refused everywhere, with the reason.** Each numeric key
+  has one stated grammar (ASCII decimal; a `-` only on the keys whose reader gives a negative a
+  meaning, marked in CONFIG.md). A refused value is named with its key, the layer it came from
+  (the environment, the config file, the default) and what is wrong with it. `qq config set`
+  refuses it and writes nothing (exit 2). `qq doctor` lists it under Config and exits 1. Any
+  other verb that reads it prints one line on stderr and exits 3, where before it could raise a
+  traceback or, in a few places, quietly read it as "skipped". The shell helpers read numeric
+  keys with the same grammar as python.
+- **A HEAD you cannot read is reported, not raised.** `brief`, `show`, `menu`, `digest`,
+  `check`, `findings` and `compact` say the HEAD "exists but is not readable by this user"
+  (distinct from "no HEAD for"), and the write verbs refuse it the same way, without a
+  traceback.
+- **The idle-checkpoint hook wakes only for new work, and refuses settings it cannot honour.**
+  A turn that only read tool results is no longer activity, so a woken session that declines
+  is not woken again; every checkpoint form (CLI, MCP, a path-qualified or prefixed `qq`) counts
+  as one. The hook entry now passes its own timeout (`--timeout 3600`), and a
+  `QQ_IDLE_AUTOSAVE_DELAY` + `QQ_IDLE_AUTOSAVE_POLL` that the timeout cannot hold, or a POLL of
+  0, is refused aloud at the Stop, once per session, rather than never firing.
+- **`qq doctor` checks the URL-keyed ask entries.** A `QQ_ASK_SLOTS` or `QQ_ASK_BUDGETS` entry whose
+  url is not exactly an endpoint `qq ask` calls (a trailing `/`, `localhost` for `127.0.0.1`) was silently
+  ignored, leaving that endpoint on the default. Doctor now names each such entry and the endpoint
+  it likely meant, or reports a malformed url; matching and routing are unchanged.
+- **The recall hook says when a config value stops it.** If `qq search` refuses a config value
+  (exit 3), the auto-recall hook tells the session once, in its additional context, instead of
+  recalling nothing in silence. Other failures stay silent, as before.
+- **`qq ask`'s step-down reports what it saw.** "Every rung failed" names every endpoint and its
+  cause, the timeout note appears only after a timeout, an answer from a later endpoint says
+  which earlier ones it stepped past (also in `--json`, as `rung_failures`), and a duplicated
+  `QQ_ASK_ENDPOINTS` entry is tried once.
+- **The stop-hook check records a check that could not run.** If `qq check --write` fails, the
+  Stop hook writes a `[T1 check-failed]` pending finding naming the cause, and the next check that
+  completes clears it. `qq check --write` with no git identity now prints the error, not a
+  traceback.
+- **ASSURANCE.md no longer states test or suite counts.** Run the gates to see them; the
+  count tool is removed.
+### What it asks of you
+
+- Nothing, to keep working. The first search after you pull converts your JSON cache to the new
+  store once, with no re-embedding: a few seconds, and a line on stderr naming both files. The
+  JSON file is left where it was, because a qq from before this change may still be reading it.
+  The cache directory's sweep removes it once `QQ_CACHE_GC_DAYS` pass without a write. Delete it
+  sooner if you want the space back and nothing older runs.
+- For the speed, install numpy for the python3 that runs qq (`python3 -m pip install numpy`, or
+  your distribution's `python3-numpy`).
+- Anything that copies the cache by name, such as a sandbox or an eval launcher, should copy
+  `SearchIndex(Config()).cache_path`, which now names the `.vec` file.
+- **Run `qq modes` once on an existing store.** New writes get the right mode, but a file nobody
+  has written since keeps the mode it had. `qq modes` lists each one; tighten them with `chmod`
+  (`o-rwx` for every file, `go-rwx` under `.git` and for a withheld topic), and run
+  `git config core.sharedRepository 0600` in the store so git's own writes follow. A store made
+  by this `qq init` starts that way.
+- **Run `qq doctor` after you pull.** A config value the old readers took but that breaks its
+  key's stated grammar (a leading `+`, a `_` digit separator, padding, a negative on an unsigned
+  key) now stops the verbs that read it with exit 3. `qq doctor` lists every such value with its
+  key and layer; fix it with `qq config set`.
+- If you wired the hooks by hand (`setup.sh --wire-claude`) rather than through the plugin,
+  re-run `setup.sh --wire-claude` so the idle-checkpoint entry passes `--timeout`. A timeout you
+  set higher is kept. Under the plugin, `QQ_IDLE_AUTOSAVE_DELAY` + `QQ_IDLE_AUTOSAVE_POLL` must
+  stay at or below 3540 seconds.
+- If you installed through the plugin marketplace, update the plugin and check that it reports
+  `0.17.0`.
+
 ## 0.16.0 — 2026-11-06 — a plugin version that moves, release tags, contract v4
 
 ### What changed

@@ -33,6 +33,8 @@ from quintessence.search import SearchIndex  # noqa: E402
 from quintessence.store import Store, StorePathError  # noqa: E402
 from quintessence.storepath import (PROJECT_STORE_DIRNAME, resolve_store_path,  # noqa: E402
                                     store_is_scaffolded)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 _RUN = subprocess.run
 
@@ -561,7 +563,7 @@ class TestInitHooks(unittest.TestCase):
                 fh.write("#!/bin/sh\nexit 0\n")
             with self.assertRaises(admin.AdminError) as cm:
                 admin._install_store_scaffold(d)
-            self.assertIn("pre-commit", str(cm.exception))
+            self.assertIn("pre-commit", unrooted(str(cm.exception)))
             with open(hp, encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "#!/bin/sh\nexit 0\n")
             with open(hp, "w", encoding="utf-8") as fh:

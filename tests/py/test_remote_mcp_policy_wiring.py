@@ -26,6 +26,8 @@ ENGINE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 sys.path.insert(0, ENGINE)
 
 from quintessence.remotepolicy import PROFILE_STANDARD, PROFILE_WIDE  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 CROWN = "covert-channel-lab"
 WITHHELD = "finnair-inflight-tunnel"
@@ -296,7 +298,7 @@ class TestBriefAuditSingleEntry(unittest.TestCase):
             lines = [l for l in captured.getvalue().splitlines() if "[qq-remote]" in l]
             self.assertEqual(len(lines), 1,
                              f"expected exactly 1 audit line, got {len(lines)}: {lines}")
-            self.assertIn("brief_error", lines[0])
+            self.assertIn("brief_error", unrooted(lines[0]))
             self.assertIn("brief error", result)
 
 
@@ -412,6 +414,35 @@ class TestRemoteFaceSanitization(unittest.TestCase):
             self.assertNotIn("127.0.0.1", result)
             self.assertNotIn("TimeoutError", result)
             self.assertNotIn("qq doctor", result)
+
+    def test_a_stepped_down_answer_carries_no_failed_rung_address(self):
+        """`ask()` carries the rungs it stepped past (`rung_failures`) and `render()` prints
+        them; on this face they are internal addresses and exception classes like the
+        answering endpoint, so neither reaches the remote caller."""
+        with tempfile.TemporaryDirectory() as home:
+            ns, _, _ = _wired_ns(home)
+            ns["_profile"].set(PROFILE_STANDARD)
+
+            class _SteppedDownAsker:
+                def ask(self, question, k=12, source=None):
+                    return {
+                        "answer": "the answer [1]",
+                        "sources": [{"n": 1, "path": "kb/quintessence/test.md",
+                                     "title": "test", "score": 0.9}],
+                        "endpoint": "http://192.0.2.5:11435",
+                        "degraded": False,
+                        "retrieval_degraded": False,
+                        "rung_failures": [{"endpoint": "http://192.0.2.6:8090",
+                                           "stage": "completion",
+                                           "cause": "TimeoutError"}],
+                    }
+
+            ns["_asker"] = _SteppedDownAsker()
+            result = ns["ask_continuity"]("test question")
+            self.assertIn("the answer [1]", result)
+            self.assertNotIn("10.0.0.", result)
+            self.assertNotIn("TimeoutError", result)
+            self.assertNotIn("stepped past", result)
 
 
 _LOCAL_ONLY_STRINGS = ["~/"]

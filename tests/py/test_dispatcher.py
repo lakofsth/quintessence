@@ -24,6 +24,8 @@ import sys
 import tempfile
 import unittest
 import uuid
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 QQ_SCRIPT = os.path.join(REPO_ROOT, "qq")
@@ -228,7 +230,7 @@ class TestCheckFamilyIsNative(DispatcherHarness):
         p = self.run_qq(["check", "--write", "--fast"])
         self.assertEqual(p.returncode, 0)
         self.assertNotIn(LEGACY_CALLED, p.stdout)
-        self.assertIn("Tier-1 + skipped T2-xref finding(s)", p.stdout)
+        self.assertIn("Tier-1 + skipped T2-xref finding(s)", unrooted(p.stdout))
         findings_path = os.path.join(self.tmp, "state", "pending-findings.md")
         with open(findings_path) as f:
             content = f.read()
@@ -335,7 +337,7 @@ class TestDelegation(DispatcherHarness):
         p = self.run_qq(["reindex"])
         self.assertEqual(p.returncode, 0)
         self.assertNotIn(LEGACY_CALLED, p.stdout)
-        self.assertIn("reindexed", p.stdout)
+        self.assertIn("reindexed", unrooted(p.stdout))
         self.assertTrue(os.path.isfile(os.path.join(self.store_dir, "INDEX.md")))
 
     def test_compact_rejects_non_integer_keep_n(self):

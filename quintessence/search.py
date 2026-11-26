@@ -8,7 +8,14 @@ path, embedder endpoint/model, source filters) flows through a `Config` resolved
 `SearchIndex.__init__` — no module-import-time `os.environ` reads, no module-level constants
 derived at import. What was a `--transcripts`-style pre-import environ trick (see qq-ask's old
 comment) becomes a constructor `overrides={...}` on a fresh `Config` instead. Stdlib-only,
-matching qqsearch_core.
+matching qqsearch_core; numpy, where importable, only makes scoring fast (VECTOR STORE below).
+
+VECTOR STORE (2026-11-26): the cache is `quintessence.vecstore`'s binary file
+(`store_cache_path`, `<stem>.<identity>.vec`), memory-mapped and never parsed as text, scored by one
+float64-accumulated matrix-vector product where numpy is importable and by `cosine` where it is
+not; written only when a build added or reaped an entry. The identity's JSON cache from before it
+is converted once (`_maybe_migrate_legacy_cache`). INVARIANTS.md:
+`qq-search-ranks-as-the-reference-reads-the-store-unparsed-and-writes-it-only-on-change`.
 
 D4 (cache identity): the on-disk cache path is derived from
 `(corpus-root realpath hash, embed model, chunker version)` — see `cache_identity()` /
@@ -55,7 +62,6 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
 import sys
 import time
@@ -63,11 +69,12 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from .atomicio import (TEMP_GRACE_SECONDS, atomic_write, atomic_write_json,
+from .atomicio import (TEMP_GRACE_SECONDS, atomic_write_json,
                        best_effort_write, is_generated_temp_name)
 from .config import Config
 from . import httpdirect
 from .store import LockTimeout, acquire_flock
+from . import vecstore
 
 HOME = os.path.expanduser("~")
 
@@ -141,6 +148,20 @@ def identity_cache_path(legacy_cache_path: str, identity: str) -> str:
     return f"{base}.{identity}{ext}"
 
 
+STORE_EXT = ".vec"
+
+
+def store_cache_path(legacy_cache_path: str, identity: str) -> str:
+    """The identity-scoped BINARY vector store (quintessence.vecstore), beside the configured
+    QQ_CACHE path: the same `<base>.<identity>` stem as `identity_cache_path`, with the extension
+    `.vec` whatever the configured one is. A different NAME from the JSON cache it supersedes, on
+    purpose: a qq that predates the store (a long-lived MCP server, a second checkout on the same
+    host) still reads and writes `identity_cache_path`'s JSON file, and would otherwise read the
+    binary file as broken JSON and re-embed the whole corpus over it."""
+    base, _ext = os.path.splitext(legacy_cache_path)
+    return f"{base}.{identity}{STORE_EXT}"
+
+
 # ---- A7 orphan decay + checkpoint cadence (judgment calls, flagged for review) --------------
 ORPHAN_DECAY_SECONDS = 14 * 86400   # a key continuously orphaned this long is force-dropped
                                     # even if the bulk >50% reap-guard would otherwise block the
@@ -205,7 +226,15 @@ class SearchIndex:
         self.source_roots = dict(source_roots) if source_roots is not None else None
 
         identity = cache_identity(self.kb_root, self.embed_model, CHUNKER_VERSION)
-        self.cache_path = identity_cache_path(self.legacy_cache_path, identity)
+        # `cache_path` is the binary store this engine reads and writes; `json_cache_path` is the
+        # identity-scoped JSON cache of the engine before it, read once to migrate (see
+        # `_maybe_migrate_legacy_cache`) and never written.
+        self.json_cache_path = identity_cache_path(self.legacy_cache_path, identity)
+        self.cache_path = store_cache_path(self.legacy_cache_path, identity)
+        if self.cache_path == self.json_cache_path:   # QQ_CACHE itself ends in `.vec`
+            self.json_cache_path = self.cache_path + ".json"
+        self._store_memo = None   # (stat key, VectorCache) of the last store read
+        self._scorer = None       # numpy scoring arrays for self._index (see _score_arrays)
 
         self._index: Optional[list] = None
         self._index_sig = None
@@ -401,7 +430,8 @@ class SearchIndex:
                 try:
                     if os.path.getsize(full) > MAXFILE:
                         continue
-                    body = open(full).read()
+                    with open(full) as fh:
+                        body = fh.read()
                 except OSError:
                     continue
                 if whole:
@@ -419,15 +449,46 @@ class SearchIndex:
 
     # ---- cache I/O (atomic: tmp + os.replace, reused for BOTH the mid-build checkpoint and the
     # true end-of-build save -- a checkpoint is just this same call, made before the reap step) --
-    def _load_cache(self) -> dict:
-        try:
-            with open(self.cache_path) as f:
-                return json.load(f)
-        except (FileNotFoundError, json.JSONDecodeError):
-            return {}
+    def _load_cache(self) -> "vecstore.VectorCache":
+        """The store as a mutable {key: vector} mapping (quintessence.vecstore.VectorCache). The
+        payload is MAPPED, never parsed as text: only the key header is JSON. An unchanged file
+        (same inode, size and mtime -- a writer only ever replaces it) is not re-read at all.
 
-    def _save_cache(self, cache: dict) -> None:
-        atomic_write_json(self.cache_path, cache)
+        With no store yet, the identity's JSON cache from before the store is read instead, so
+        a reader that runs before the one-time migration (or whose migration could not take the
+        lock) still has every vector rather than none. A file that is not a store reads as empty,
+        loudly -- the next save replaces it, as a corrupt JSON cache was replaced before."""
+        try:
+            st = os.stat(self.cache_path)
+        except OSError:
+            st = None
+        if st is not None:
+            key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            if self._store_memo is not None and self._store_memo[0] == key:
+                return self._store_memo[1].copy()
+            try:
+                vc = vecstore.read(self.cache_path)
+            except (vecstore.NotAStore, OSError) as e:
+                sys.stderr.write(f"qq-search: {e} – reading it as an empty cache\n")
+                return vecstore.VectorCache()
+            if vc is not None:
+                self._store_memo = (key, vc)
+                return vc.copy()
+        legacy = self._read_json_cache(self.json_cache_path)
+        return vecstore.VectorCache.from_dict(legacy or {})
+
+    @staticmethod
+    def _read_json_cache(path: str) -> Optional[dict]:
+        """A JSON-era cache file as a dict, or None if absent, unreadable or not an object."""
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _save_cache(self, cache, mode: Optional[int] = None) -> None:
+        vecstore.save(self.cache_path, cache, mode=mode)
 
     # ---- A1 remainder (LOW severity): cache lock, keyed on cache identity ----------------------
     def _cache_lock(self):
@@ -456,64 +517,77 @@ class SearchIndex:
 
     # ---- legacy-cache migration ------------------------------------------------------------
     def _maybe_migrate_legacy_cache(self) -> None:
-        """Copy the legacy cache (QQ_CACHE) into this identity's path, ONCE, IF the identity
-        file doesn't exist yet, the legacy file does, AND a sample of the CURRENT corpus's
-        chunk keys already hits the legacy cache under the CURRENT model. JUDGMENT CALL flagged
-        for review: `_MIGRATION_SAMPLE_SIZE`/`_MIGRATION_HIT_THRESHOLD` are a cheap, reasonable
-        default (25 chunks, majority hit), not a number anything else depends on. A
-        model mismatch (or an inconclusive/empty sample) leaves the identity cache absent, so
-        THIS build simply embeds fresh under the new identity — never silently wrong, only
-        potentially a one-time full re-embed if the sample happens to be unlucky."""
-        if self._migrated or os.path.exists(self.cache_path) or not os.path.exists(self.legacy_cache_path):
+        """Write this identity's binary store, ONCE, from the JSON cache an earlier engine left,
+        with no re-embedding. Two sources, tried in order, and only while no store exists yet:
+
+          1. `json_cache_path` -- this identity's own JSON cache (the format before
+             quintessence.vecstore). Converted unconditionally: it is the same identity, so
+             every key in it was embedded under this corpus root, model and chunker version.
+          2. the legacy QQ_CACHE path (the D4 cutover, unchanged in substance), converted IF a
+             sample of the CURRENT corpus's chunk keys already hits it under the CURRENT model.
+             JUDGMENT CALL flagged for review: `_MIGRATION_SAMPLE_SIZE`/
+             `_MIGRATION_HIT_THRESHOLD` are a cheap, reasonable default (25 chunks, majority
+             hit), not a number anything else depends on. A model mismatch (or an
+             inconclusive/empty sample) leaves the store absent, so THIS build simply embeds
+             fresh -- never silently wrong, only potentially a one-time full re-embed if the
+             sample happens to be unlucky.
+
+        The conversion runs under `_cache_lock()` and re-checks for a store inside it, so two
+        first users do not both pay the conversion. A lock timeout skips it for this run;
+        `_load_cache` still reads the JSON source meanwhile, so nothing is re-embedded.
+
+        The source's MODE travels with the vectors (`mode=`): a deliberately-0600 cache must not
+        become a 0644 store (fourteenth pass, F1, which found the same loss on the earlier
+        copy-based cutover). The JSON source is left where it is -- a qq that predates the store
+        may still be using it -- and is no longer this instance's own file, so the identity GC
+        sweeps it once QQ_CACHE_GC_DAYS pass without a write. Its orphan-ages sidecar is carried
+        to the store's, so a key's decay clock does not restart at the cutover."""
+        if self._migrated or os.path.exists(self.cache_path):
             return
         self._migrated = True
         try:
-            with open(self.legacy_cache_path) as f:
-                legacy = json.load(f)
-        except (OSError, ValueError):
+            with self._cache_lock():
+                if os.path.exists(self.cache_path):
+                    return
+                self._migrate_locked()
+        except LockTimeout as e:
+            sys.stderr.write(f"qq-search: {e} – vector-store migration deferred to a later run\n")
+
+    def _migrate_locked(self) -> None:
+        for src, sampled in ((self.json_cache_path, False), (self.legacy_cache_path, True)):
+            try:
+                src_mode = stat.S_IMODE(os.stat(src).st_mode)
+            except OSError:
+                continue
+            data = self._read_json_cache(src)
+            if not data:
+                continue
+            note = "same identity"
+            if sampled:
+                sample = []
+                for _label, _path, _title, text in self.chunks():
+                    sample.append(text)
+                    if len(sample) >= _MIGRATION_SAMPLE_SIZE:
+                        break
+                if not sample:
+                    return
+                hits = sum(1 for t in sample
+                           if hashlib.sha256(f"{self.embed_model}\0{t}".encode()).hexdigest()
+                           in data)
+                if hits < len(sample) * _MIGRATION_HIT_THRESHOLD:
+                    return
+                note = (f"model match confirmed by a {len(sample)}-chunk sample, {hits} hit")
+            os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
+            self._save_cache(data, mode=src_mode)
+            ages_src = src + ".orphan-ages.json"
+            if not os.path.exists(self._orphan_ages_path()) and os.path.exists(ages_src):
+                ages = self._read_json_cache(ages_src)
+                if ages:
+                    self._save_orphan_ages(ages)
+            sys.stderr.write(
+                f"qq-search: migrated embedding cache {src} ({len(data)} vectors; {note}) -> "
+                f"{self.cache_path} – binary vector store, no re-embed\n")
             return
-        if not isinstance(legacy, dict) or not legacy:
-            return
-        sample = []
-        for _label, _path, _title, text in self.chunks():
-            sample.append(text)
-            if len(sample) >= _MIGRATION_SAMPLE_SIZE:
-                break
-        if not sample:
-            return
-        hits = sum(1 for t in sample
-                   if hashlib.sha256(f"{self.embed_model}\0{t}".encode()).hexdigest() in legacy)
-        if hits < len(sample) * _MIGRATION_HIT_THRESHOLD:
-            return
-        os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
-        # Streamed through the atomic primitive, not shutil.copy2. copy2 truncates the
-        # destination and streams into it, so a concurrent `qq search` reading the identity
-        # cache during a D4 cutover got truncated JSON -- reproduced by the thirteenth pass at
-        # 44 torn reads against 2 clean while copying 1.3 MB. _load_cache swallows the
-        # ValueError and returns {}, so the visible cost was a silent full re-embed rather than
-        # corruption, which is exactly why nothing noticed. Streaming (not read-then-write)
-        # because this file reaches ~350 MB.
-        #
-        # What copy2 carried, and what happens to each property here. CONTENTS: copied, by
-        # copyfileobj. MODE: carried, by `mode=` below -- an atomic write cannot get this from
-        # the destination, which by the guard above cannot exist, so the FIRST version of this
-        # replacement dropped it and migrated a deliberately-0600 cache at 0644 for good
-        # (fourteenth pass, F1). Read from the fd we are copying FROM, so it cannot race a
-        # chmod between the stat and the read. MTIME and ATIME: not carried; nothing reads
-        # either, and the GC protects this path by name rather than by age. FILE FLAGS
-        # (`st_flags`): not carried, and not carriable -- copystat only does this on BSD-family
-        # platforms, and Linux has no equivalent. EXTENDED ATTRIBUTES: not carried; nothing
-        # here sets any on a cache file, and copystat's own attempt is best-effort. OWNER and
-        # GROUP: copy2 never carried these either (documented), so nothing changed -- the file
-        # is written by the running user in both versions.
-        with open(self.legacy_cache_path, encoding="utf-8") as src:
-            legacy_mode = stat.S_IMODE(os.fstat(src.fileno()).st_mode)
-            with atomic_write(self.cache_path, mode=legacy_mode) as dst:
-                shutil.copyfileobj(src, dst)
-        sys.stderr.write(
-            f"qq-search: migrated legacy embedding cache ({len(legacy)} vectors; model match "
-            f"confirmed by a {len(sample)}-chunk sample, {hits} hit) -> {self.cache_path} – D4 "
-            f"cutover without a full re-embed\n")
 
     # ---- A7: final reap (bulk guard + bounded per-key decay) -----------------------------------
     def _orphan_ages_path(self) -> str:
@@ -531,17 +605,24 @@ class SearchIndex:
         with best_effort_write("orphan-ages sidecar", path):
             atomic_write_json(path, ages)
 
-    def _reap(self, cache: dict, live: set, now: Optional[float] = None) -> dict:
+    def _reap(self, cache, live: set, now: Optional[float] = None):
         """End-of-build only (never mid-checkpoint). Two independent mechanisms:
           1. Bulk reap-guard (unchanged): refuse to drop >50% of the cache in one save unless
              QQ_REAP_FORCE=1 -- protects against a partial-corpus-view/model-rename wipe.
           2. A7 orphan decay: a key continuously orphaned for >= ORPHAN_DECAY_SECONDS is
              force-dropped regardless of #1 -- so a cache that legitimately, persistently trips
              the bulk guard (not a one-off wipe) still eventually bounds its own size.
-        """
+
+        Returns a new mapping (the argument is not mutated): a `dict` or a
+        `vecstore.VectorCache`, whichever came in, with the dropped keys deleted -- so a store's
+        kept rows stay mapped rather than being copied out into a fresh dict on every build. A
+        reap that drops nothing returns a mapping of the same length, which is how
+        `_final_save_locked` knows not to write. The orphan-ages sidecar, likewise, is written
+        only when its contents change."""
         now = now if now is not None else time.time()
         orphans = {k for k in cache if k not in live}
         ages = self._load_orphan_ages()
+        cache = cache.copy()
         decay_drop = set()
         next_ages: dict = {}
         for k in orphans:
@@ -550,9 +631,9 @@ class SearchIndex:
                 decay_drop.add(k)
             else:
                 next_ages[k] = first_seen
-        if decay_drop:
-            cache = {k: v for k, v in cache.items() if k not in decay_drop}
-            orphans -= decay_drop
+        for k in decay_drop:
+            del cache[k]
+        orphans -= decay_drop
         would_drop = len(orphans)
         if would_drop > len(cache) // 2 and not self.reap_force:
             if would_drop:
@@ -561,9 +642,11 @@ class SearchIndex:
                     f"vectors in one save (partial corpus view or model change?); set "
                     f"QQ_REAP_FORCE=1 to override\n")
         else:
-            cache = {k: v for k, v in cache.items() if k in live}
+            for k in orphans:
+                del cache[k]
             next_ages = {}
-        self._save_orphan_ages(next_ages)
+        if next_ages != ages:
+            self._save_orphan_ages(next_ages)
         return cache
 
     # ---- P8 recall composition GC rider: sweep orphaned per-identity cache files -------------
@@ -617,6 +700,11 @@ class SearchIndex:
         cutoff = time.time() - self.gc_days * 86400
         own = {self.cache_path, self._orphan_ages_path(), self.cache_path + ".lock",
                self.legacy_cache_path}
+        if not os.path.exists(self.cache_path):
+            # Until the store exists, this identity's JSON cache is its migration source and is
+            # protected as the cache itself was; after it, the JSON is an old engine's file and
+            # ages out under QQ_CACHE_GC_DAYS like any other.
+            own.add(self.json_cache_path)
         for name in names:
             if name.endswith(".lock"):   # population-claim-check: not a completeness claim
                 continue   # HARD CONSTRAINT: never a lock file
@@ -769,22 +857,37 @@ class SearchIndex:
         except LockTimeout as e:
             sys.stderr.write(f"qq-search: {e} – checkpoint skipped, retrying at the next "
                               f"checkpoint/final save\n")
-            merged = dict(local_cache)
+            merged = local_cache.copy()
             merged.update(new_keys)
             return merged
 
     def _final_save_locked(self, pending: dict, live: set, miss: int, n_before: int) -> None:
         """The end-of-build span: re-load, merge `pending` in, reap (against `live` — safe only
         because two concurrent same-identity builders share the same D4 identity and so, modulo
-        timing skew, the same corpus view), save if anything actually changed. On a lock
-        timeout: loud stderr only — the caller's in-memory `index` for THIS call is already
-        complete/correct regardless (see build_index); only on-disk persistence lags."""
+        timing skew, the same corpus view), save ONLY if this span added an entry or the reap
+        dropped one. On a lock timeout: loud stderr only — the caller's in-memory `index` for
+        THIS call is already complete/correct regardless (see build_index); only on-disk
+        persistence lags.
+
+        The write condition is what this span changed, judged against the file as re-loaded
+        here — not `miss`, and not a length compared with the build's first load. `miss` counts
+        vectors a mid-build checkpoint may already have written, and a length that moved because
+        ANOTHER builder saved in between is that builder's change, already on disk; either one
+        made every such search rewrite the whole store (750 MB as JSON) for nothing. A key in
+        `pending` that a concurrent builder already wrote is not re-added: for one identity the
+        key is a hash of model and text, so the vector is the same one. (`miss`/`n_before` stay
+        in the signature for the callers and tests that pass them.)"""
         try:
             with self._cache_lock():
                 cache = self._load_cache()
-                cache.update(pending)
+                added = 0
+                for k, v in pending.items():
+                    if k not in cache:
+                        cache[k] = v
+                        added += 1
+                n_merged = len(cache)
                 cache = self._reap(cache, live)
-                if miss or pending or len(cache) != n_before:
+                if added or len(cache) != n_merged:
                     self._save_cache(cache)
         except LockTimeout as e:
             sys.stderr.write(f"qq-search: {e} – final save skipped this run (this call's own "
@@ -814,6 +917,7 @@ class SearchIndex:
         cache = self._load_cache_locked(force)
         n_before = len(cache)
         index, live, miss, dropped = [], set(), 0, []
+        keys: list = []      # the cache key of each index entry, parallel to `index`
         per_source: dict = {}
         since_checkpoint = 0
         pending: dict = {}   # keys embedded since the last successful locked load/save span
@@ -821,7 +925,7 @@ class SearchIndex:
             per_source[label] = per_source.get(label, 0) + 1
             key = hashlib.sha256(f"{self.embed_model}\0{text}".encode()).hexdigest()
             live.add(key)
-            vec = cache.get(key)
+            vec = cache.view(key) if isinstance(cache, vecstore.VectorCache) else cache.get(key)
             if vec is None:
                 vec = self.embed(text, self._doc_prefix())   # UNLOCKED — can take minutes; the
                                                                # lock must never span this call
@@ -837,6 +941,7 @@ class SearchIndex:
                     pending = {}
                     since_checkpoint = 0
             index.append((label, path, title, text, vec))
+            keys.append(key)
         self.last_build_dropped = dropped
 
         # This "did a configured source produce anything" sanity check is meaningful only in
@@ -856,7 +961,82 @@ class SearchIndex:
         self._final_save_locked(pending, live, miss, n_before)
         self._index = index
         self._index_sig = sig
+        self._index_keys = keys
+        self._index_cache = cache
+        self._scorer = None
         return index
+
+    # ---- scoring: one normalised matrix-vector product (numpy), or `cosine` without it -------
+    def _score_arrays(self):
+        """(matrices, positions, norms, labels) for the current `self._index`, built once per
+        index and only when numpy is importable; None otherwise.
+
+        Every vector an entry scores against is a row either of the mapped store matrix the
+        build ended on (`_index_cache`'s base; no copy) or of a small matrix stacked from the
+        vectors embedded since that load. `positions[i]` is entry i's row in the two laid end to
+        end, so a search is `concat(base @ q, extra @ q)[positions]` -- a matrix-vector product
+        per matrix and a gather. Row norms are float64 sums of the stored float32 values."""
+        np = vecstore.numpy()
+        if np is None or self._index is None:
+            return None
+        if self._scorer is not None and self._scorer[0] is self._index:
+            return self._scorer[1]
+        keys = getattr(self, "_index_keys", None)
+        cache = getattr(self, "_index_cache", None)
+        if keys is None or len(keys) != len(self._index):   # an _index set by hand: no rows
+            keys, cache = [None] * len(self._index), None
+        base = cache.base_matrix() if isinstance(cache, vecstore.VectorCache) else None
+        n_base = 0 if base is None else base.shape[0]
+        pos = np.empty(len(self._index), dtype=np.int64)
+        extra_vecs = []
+        for i, key in enumerate(keys):
+            r = cache.row_of(key) if base is not None else -1
+            if r >= 0:
+                pos[i] = r
+            else:
+                pos[i] = n_base + len(extra_vecs)
+                extra_vecs.append(self._index[i][4])
+        mats, norms = [], []
+        if base is not None:
+            mats.append(base)
+            norms.append(np.sqrt(np.einsum("ij,ij->i", base, base, dtype=np.float64)))
+        if extra_vecs:
+            width = max(len(v) for v in extra_vecs)
+            extra = np.zeros((len(extra_vecs), width), dtype=np.float32)
+            for j, v in enumerate(extra_vecs):
+                extra[j, :len(v)] = np.asarray(v, dtype=np.float32)
+            mats.append(extra)
+            norms.append(np.sqrt(np.einsum("ij,ij->i", extra, extra, dtype=np.float64)))
+        all_norms = np.concatenate(norms) if norms else np.zeros(0)
+        labels = np.array([r[0] for r in self._index], dtype=object)
+        arrays = (mats, pos, all_norms[pos] if len(pos) else all_norms, labels)
+        self._scorer = (self._index, arrays)
+        return arrays
+
+    def _vector_scores(self, qv, arrays):
+        """Every index entry's cosine with `qv`, as `cosine()` defines it: the dot product over
+        the shorter of the two vectors (`zip` truncation), divided by the FULL norms of both,
+        and 0.0 where either norm is zero."""
+        np = vecstore.numpy()
+        mats, pos, norms, _labels = arrays
+        q = np.asarray(qv, dtype=np.float64).reshape(-1)
+        qn = float(np.sqrt(np.dot(q, q)))
+        dots = []
+        for m in mats:
+            d = min(m.shape[1], q.shape[0])
+            # Accumulated in float64 over the float32 rows, without copying the matrix to
+            # float64. A float32 product (`m @ q.astype(float32)`) is ~40% faster and differed
+            # from `cosine` by up to 9.8e-7 on the live 34k-entry corpus; this differs by 3e-15
+            # (the embedder's values are float32 already, so storing them as float32 loses
+            # nothing). Measured 2026-11-26, deliverables/live-differential.py.
+            dots.append(np.einsum("ij,j->i", m[:, :d], q[:d], dtype=np.float64) if d
+                        else np.zeros(m.shape[0], dtype=np.float64))
+        dot = (np.concatenate(dots) if dots else np.zeros(0))[pos]
+        denom = norms * qn
+        out = np.zeros(len(pos), dtype=np.float64)
+        ok = denom != 0
+        out[ok] = dot[ok] / denom[ok]
+        return out
 
     def probe_embedder(self):
         try:
@@ -962,9 +1142,20 @@ class SearchIndex:
                 return fallback, {"floored": 0}
             return fallback
         index = self.build_index()
-        cand = [r for r in index if source is None or r[0] == source]
-        scored = sorted(((self.cosine(qv, v), lb, p, t, txt) for lb, p, t, txt, v in cand),
-                        key=lambda x: -x[0])[:k]
+        arrays = self._score_arrays()
+        if arrays is not None:
+            np = vecstore.numpy()
+            sc = self._vector_scores(qv, arrays)
+            sel = np.arange(len(index)) if source is None else \
+                np.flatnonzero(arrays[3] == source)
+            # A STABLE sort on the negated score is the ordering `sorted(..., key=-score)` gives
+            # below: equal scores keep index order.
+            order = sel[np.argsort(-sc[sel], kind="stable")][:k]
+            scored = [(float(sc[i]),) + tuple(index[i][:4]) for i in order]
+        else:
+            cand = [r for r in index if source is None or r[0] == source]
+            scored = sorted(((self.cosine(qv, v), lb, p, t, txt) for lb, p, t, txt, v in cand),
+                            key=lambda x: -x[0])[:k]
         hits = [{"score": round(score, 4), "source": lb, "path": p, "title": t,
                  "snippet": re.sub(r"\s+", " ", txt)[:280], "text": txt}
                 for score, lb, p, t, txt in scored]

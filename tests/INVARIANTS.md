@@ -2,7 +2,7 @@
 
 One sentence per invariant, the rule that derives every site it binds, and the test that
 quantifies over that derivation. A fix diff is judged against this register before it is
-priced.
+priced. The marker line below the title declares this file an append-only register: when two branches have each added an entry and the second is brought to the tip, the landing keeps both additions instead of stopping on the conflict (the old queue's merge-queue.sh and the new queue's rebase both read this exact line, in the file's first 40 lines); a branch that rewrites or removes lines of the file is still stopped.
 
 Entries are keyed by **subject**, not by a running integer: a number read off the tail
 collides the moment a branch is a second writer, and this repo is worked on branches. Cite
@@ -202,17 +202,27 @@ stepped past the 125B tier to a slower one, with only the answering endpoint cha
 - Site derivation: `_WHOLE_NUMBER_RE.fullmatch` in `_url_int_entries` — the one recognition
   point for both keys shaped `url=<whole number>` (`QQ_ASK_SLOTS` and `QQ_ASK_BUDGETS`), so a
   third key of this shape added later inherits the grammar without a new site.
-- Pin: `tests/py/test_ask.py::TestWholeNumberValueSpellings` (landed by `9b42d10`; certify `20260929T003639Z`).
+- Conversion clause: the grammar does not make `int()` total — CPython refuses a
+  digit string over 4300 digits with `ValueError`. Every `QQ_ASK_SLOTS`/`QQ_ASK_BUDGETS` entry
+  either converts or is skipped; none raises out of Ask construction. Site: the `try`/`except
+  ValueError` around `int(value)` in `_url_int_entries`.
+- Pin: `tests/py/test_ask.py::TestWholeNumberValueSpellings` (landed by `9b42d10`; certify `20260929T003639Z`);
+  the conversion clause by `test_a_value_int_cannot_convert_is_skipped_not_fatal` (5000 digits,
+  both keys; red at `cdb6c53^`, 3 failures) with `test_control_a_long_value_int_can_convert_is_still_read`.
 
 ## `a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only`
 
-**A typed integer read from configuration is accepted only as ASCII decimal digits; every other spelling is refused with the field named, the same way a malformed `url=` is.**
+**Every typed numeric config key has one stated grammar per type, signed or unsigned as its KeyDef declares; a value the reader refuses is refused as a `ConfigError` naming the key, the layer that supplied the value and the reason, and no value a key's reader gives a meaning to is refused.** **A value any qq reader refuses is refused at `qq config set`, reported by `qq doctor` naming the key (exit 1), and ends every entry point that reads it with one stderr line naming the key, value, layer and reason and exit 3 (the layer is the config file for a file value a bash loader exported into a child's environment, and the environment once a caller overrides it) — never a traceback, never silence; the Stop hook records a `qq check --write` that could not run as a pending finding; and the bash readers of a numeric key read it through `_qq_int_key`, which accepts exactly the spellings python accepts.** (The anchor keeps its first wording so citations still resolve; amended 2026-11-16 for the config-grammar series part 1 and 2026-11-23 for part 2, including the layer clause after review 20261123T094301Z-10ca4ff3.)
 
-*Instance that earned it:* `Config._coerce`'s int branch was a bare `int(raw)`, so `QQ_LOCK_WAIT=1_000`, `+7`, ` 5` or Arabic-Indic digits were accepted as numbers the operator may not have written, while the `url=<whole number>` grammar refused the same spellings — two grammars in one file.
+*Instance that earned it:* `Config._coerce`'s int branch was a bare `int(raw)`, so `QQ_LOCK_WAIT=1_000`, `+7`, ` 5` or Arabic-Indic digits were accepted as numbers the operator may not have written. The first repair (`d0b955d`) hand-listed one signed key, so `QQ_CACHE_GC_DAYS=-1`, which `search.py` reads as "sweep disabled", began to break search and recall. It called `-1` "not a number" without saying where it came from, let a 4300+ digit string out as a bare `ValueError`, and left the float branch on bare `float(raw)`, which read `QQ_SEARCH_MIN_SIM=0_35` as 35.0 and `nan` as nan, so recall returned nothing. A malformed `url=` entry (`ask._url_int_entries`) is *ignored*, not refused: same digits grammar, a different response, because there a malformed entry falls back to "unconfigured".
 
-- Site derivation: `Config._coerce`'s int branch (`_WHOLE_NUMBER_RE` / `_SIGNED_INT_RE` in `quintessence/config.py`), reached by every registered `int` key via `get`. The only key admitting a leading `-` is `QQ_EMBED_NUM_GPU` (Ollama `num_gpu`, -1 = automatic). Refusal is a `ConfigError` naming the key.
-- Sweep: other `int(` sites take regex-derived or non-config text (`ask._url_int_entries` is already grammar-guarded; refs/findings/cli parse regex groups or `--ref` text), so none reads raw config text.
-- Pin: `tests/py/test_config.py::TestTypedIntegerGrammar`; with the bare `int(raw)` restored 22 tests fail.
+- Site derivation: `Config._coerce` → `_coerce_number` (`_UNSIGNED_GRAMMAR` / `_NUMBER_RE` in `quintessence/config.py`), reached by every registered `int` and `float` key via `get` and `get_noenv`, which pass the layer from `raw_source`. Signedness is `KeyDef.signed`. The keys declared signed are those whose reader gives a negative a meaning: the readers that compare the value with 0 (`QQ_CACHE_GC_DAYS` `<= 0`, `QQ_SEARCH_MIN_SIM` `> 0`), found by an AST walk over every tracked `.py` outside `tests/`, plus `QQ_EMBED_NUM_GPU` (passed through to Ollama) and the cosine and day-difference thresholds `QQ_ASK_MIN_SIM`, `QQ_XREF_SIM` and `QQ_XREF_DAYS`, which are compared with signed quantities. `QQ_LOCK_WAIT` and the size, count and limit keys stay unsigned: a negative there behaves as 0 at best, and `flock -w -1` refuses it.
+- Sites of the part-2 clause (2026-11-23): `Config.validate_set` runs `_coerce` on the value as the file will hold it (`_dotenv_value`: trimmed, unquoted), so `qq config set QQ_LOCK_WAIT +7` exits 2 and writes nothing while `" 5"` is stored, because the reader reads `5`. `pipeexit.run` is the one handler every entry point passes through (`tests/py/test_pipeexit.py` derives them), so a `ConfigError` escaping any `main` becomes `config.refusal_line` and `CONFIG_REFUSED_EXIT` (3). It looks the config module up in `sys.modules`, because not every face imports it. A broad `except Exception` over a call that reads a numeric key re-raises `ConfigError` first: `qq check`'s xref leg (it used to read a refusal as "xref skipped"), `write._append_activity_log` and `refsresolve.sweep`. `qq doctor` resolves every KEYS entry through `get` and `get_noenv` (`admin.config_refusals`), shows each refusal as an ✗ and exits 1, and names a refusal raised while building `SearchIndex`/`Ask` instead of "could not import". `qq config get` still prints a refused file value but names the refusal on stderr and exits 3. `finalize-check.sh` reads the status of `qq check --write` (and a snapshot `finalize` that exits 3). On failure it prints the last stderr line and writes a `[T1 check-failed]` line into its own `CHECKRUN` section of pending-findings.md. The section is cleared by any `qq check --write` that runs to its write (`checks.persist_findings`), not only by a Stop's own check, so a fixed cause plus a manual `qq check --write` leaves no `[T1 check-failed]` line (`TestACompletedCheckWriteClearsAnEarlierCheckFailure`, red at the base; reverting the clear goes red); a Stop's own check rewrites it too; a Stop that only snapshotted adds its own lines and clears nothing (reviews of 19bdb34: a second Stop of the session emptied it while the check still failed). `consistency-audit.sh` and `fidelity-audit.sh` read `findings_set_section`'s status: a write it refuses (a `QQ_LOCK_WAIT` the reader refuses, exit 3) or a lock it could not get fails the run with that status, keeps the baseline and leaves the agent's findings file in place, never "done". A write verb reads `QQ_COMPACT_SOFT_*` before it writes (`write._compact_soft_limits`), so a refusal there leaves the store as it was and a re-run after the fix lands the line once. In bash, `_qq_int_key KEY DEFAULT` (`qq-config.sh`) is python's unsigned-int grammar: same reasons in the same order, status 3. Its "surrounding whitespace" is `str.strip()`'s set (`_qq_pystrip`, bytes under `LC_ALL=C`), which `_qq_config_pairs` and the csvpath split use too, so a value `qq config set` stores and python reads is read the same by bash and by a python child of a sourcing shell. It shows the value as python's `repr` does (`_qq_shown`), so its line is python's byte for byte and a control character is visible, not acted on. `qq-lib.sh`'s `qq_lock_acquire`, `findings.sh`'s `findings_with_state_lock` and `idle-autosave.sh`'s DELAY/POLL read through it. The Stop hook is the one entry point that does not end with exit 3: it gives `_qq_int_key`'s line as the reason it cannot honour its settings (every-idle-autosave-setting-fires-as-configured-or-is-refused-where-the-operator-sees-it), so the Stop exits 2 at once and wakes the session with it, `--required-timeout` exits 1 and `setup.sh --wire-claude` prints it. Its range checks on a number `_qq_int_key` accepted (POLL of at least 1, at most 9 digits, the fit against the timeout) are the hook's alone, and name the layer through the same `_qq_key_layer`. They test the number `_qq_int_key` read and show the value as written (`'000'`, not `'0'`). `qq-lib.sh`'s raw COMPACT/BODY defaults, which no shell file read, are removed. Layer attribution across the bash→child seam: `_qq_load_config` exports `_QQ_FROM_FILE`, the keys it took from the file, and a reader names the file for such a key only while the value is still the file's own bytes (`_qq_int_key` compares with `_qq_file_value`; python's `Config._refusal_source` with `_file_values`), so a hook that sources `qq-config.sh` and runs `qq` names the file, and `KEY=5 qq ...` names the environment. `raw_source` itself is unchanged (storepath's pin test reads it). Both loaders' parse is one function each (`_qq_config_pairs` in bash).
+- Recall-hook clause (26 Nov 2026): `resume-match.sh` (UserPromptSubmit) used to discard qq-search's stderr and status, so a refused value (`QQ_EMBED_NUM_GPU=+1`) left recall off with only the prime note shown. It now captures the status: on exit 3 (`CONFIG_REFUSED_EXIT`) it adds to `additionalContext`, once per session (sentinel `.cfg-refused-<sid>`, tidied with the other sentinels), that recall is off, with qq-search's refusal line; every other qq-search failure stays silent, and the hook still exits 0 and never blocks. Pin: `tests/py/test_recall_hook_refusal.py`, red at 9c1588f; reverting the status capture goes red.
+- Spelling clause (26 Nov 2026): after a successful `qq config set KEY VALUE` every reader reads VALUE for KEY, whatever spelling of the key's line the file held (indented, a space before `=`, a CRLF end), and `qq config get` reports the line the readers take. `admin._line_key` reads a line as `Config._parse_dotenv` and `_qq_config_pairs` do (trimmed, key trimmed), and `config_get` and `config_set` both find the key's line through it, where each had used `startswith(f"{key}=")`. `set` drops every such line and appends one; a commented line stays. Pin: `tests/py/test_config_set_spelling.py`, red at `1ffed27` for five spellings; reverting `_line_key` use in `config_set` or in `config_get` goes red.
+- Line-separator clause (26 Nov 2026): no `qq config set` leaves the file holding a line it was not asked to write. `set` still refuses only LF and CR, because those are the readers' line ends (`Config._parse_dotenv` splits on `\n`, bash reads to LF); what changed is how the file is split. `admin._config_file_lines` used `str.splitlines()`, which also splits on `\x0b`, `\x0c`, `\x1c`-`\x1e`, `\x85`, `\u2028` and `\u2029`, so a value holding one (say for `QQ_CORPUS_NAME`) became two lines on the *next* set, one of them `QQ_LOCK_WAIT=+7`, a refused value no check had seen (or a `QUINTESSENCE_DIR` or gate-key line the guards never saw). It now reads with `newline=""` and splits on `\n` alone. Refusing the separators at set was not chosen, since a value the readers accept would be refused for no reader's sake. Pin: `tests/py/test_config_set_one_line.py`, red at the base for eight separators; reverting the split goes red.
+- Sweep: other `int(`/`float(` sites take regex-derived or non-config text (`ask._url_int_entries` is grammar-guarded; refs/findings/cli parse regex groups or `--ref` text). In shell, no tracked file outside `tests/` expands a numeric key except through `_qq_int_key`, derived by walking every `.sh` and bash-shebang file, so "none reads raw config text" now holds for bash too. Only `ConfigError` is raised by a typed read (the bool, csv and path coercions never refuse), so the broad catches that matter are those over numeric reads. The walk finds those one call level deep, by name: functions that read directly and classes whose `__init__` does. Known limit: a reader two calls deep. A `PYTHONINTMAXSTRDIGITS` the two processes see differently also moves the int limit apart.
+- Pin: `tests/py/test_config.py::TestTypedNumberGrammar`; `test_every_key_whose_reader_gives_non_positive_a_meaning_is_signed` holds the AST walk, with GC_DAYS and SEARCH_MIN_SIM as its positive control. Each of nine mutations goes red: GC_DAYS or SEARCH_MIN_SIM unsigned, a generic reason, the negative reason, the layer dropped in `get` or `get_noenv`, bare `float()`, the int-limit catch removed, the finiteness check removed. Part 2: `tests/py/test_config_refusal_surfaces.py`, where the oracle is `Config.get` over the bytes `set` would write and the keys, verbs, shell files and catches are all derived. Red at `ba4946a` in every class. Each of these mutations goes red: the set check off, set checking the unparsed value, `config get`'s file-value check off, the pipeexit handler off, the xref, activity-log and sweep re-raises off, doctor's key sweep off, doctor's SearchIndex branch off, finalize-check's CHECKRUN write off, `findings.sh` back on raw `$QQ_LOCK_WAIT`, `_qq_int_key` accepting '+', and a call-site default that differs from the registry. After review 20261123T094301Z-10ca4ff3, five more, each red: python ignoring `_QQ_FROM_FILE`, python dropping the equality check, bash not exporting the marker, bash dropping the equality check, and doctor's sweep without `get_noenv` (`test_a_bad_file_value_masked_by_a_good_environment_value_is_still_named`). After the reviews of 19bdb34, each red with its fix reverted: `TestBashRefusalLineIsPythons`, `TestAValueConfigSetAcceptsReadsTheSameEverywhere` and `test_config_parity.py::test_every_character_str_strip_trims_is_trimmed_on_both_sides` (qq-config.sh), `TestAStopThatOnlySnapshotsKeepsACheckFailure` (finalize-check.sh), `TestAuditsDoNotReportAFindingsWriteThatFailed` (each audit runner), `TestARefusalNeverFollowsALandedWrite` (write.py) and `TestIdleAutosaveRangeChecksShowTheValueAsWritten` (idle-autosave.sh).
 
 ## `a-hook-never-decides-permission`
 
@@ -258,7 +268,7 @@ the hooks' environment.** A value with an embedded newline appended further line
 the relocation guard (M2, reproduced); exporting arbitrary identifiers reached `PATH`,
 `PYTHONPATH`, `BASH_ENV`.
 
-- Site derivation: `admin.config_set` (the only writer); `_qq_load_config` (the only exporter).
+- Site derivation: `admin.config_set` (the only writer); `_qq_load_config` (the only exporter). Besides the file's own keys it exports `_QQ_FROM_FILE`, the names of the keys it took from the file (attribution for a refusal's layer, `a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only`); it carries no file value.
 - Pin: `tests/py/test_trust_boundaries.py::TestConfigSet`,
   `tests/test-trust-edges.sh` (`config-export-filter`).
 
@@ -408,6 +418,14 @@ its path named.** (L6)
 
 - Pin: `tests/py/test_trust_boundaries.py::TestAtomicFsync`.
 
+## `a-generated-doc-is-replaced-whole-or-not-at-all`
+
+**`tools/gen_config_docs.py --write` replaces its target by a same-directory temp, `fsync` and
+`os.replace`; a write that fails part-way (full disk, file-size
+limit) leaves the original byte-intact and no temp behind.**
+
+- Pin: `tests/py/test_config_docs.py::TestWriteIsAtomic`.
+
 ## `generated-shell-quotes-every-interpolated-path`
 
 **A path interpolated into generated shell (`tsk`'s runner script, `setup.sh`'s hook command)
@@ -455,6 +473,14 @@ after a failed rung, and never the rung the ladder started at.** (A review resid
   with it printing the first-picked rung.
 
 ## `the-count-tool-writes-what-the-gate-reads-or-nothing`
+
+**RETIRED 22 Nov 2026 (the maintainer's ruling: drop the test counts from ASSURANCE.md rather than
+regenerate them).** ASSURANCE.md no longer states a python test count or a shell-suite count, so
+there is no figure for a tool to write or a gate to read: `tools/sync_assurance_counts.py`, the
+count gate (`tests/py/test_assurance_counts.py`'s two count classes) and their eight test files
+were removed in the same commit. The figure was the commonest conflict between concurrent
+branches, since every test-adding branch edited the same line. The text below is the record of
+what held until then.
 
 **`tools/sync_assurance_counts.py` either leaves ASSURANCE.md stating exactly the python count
 and the shell-suite count the count gate (`tests/py/test_assurance_counts.py`) checks, or exits
@@ -605,26 +631,119 @@ passed the gate before the commit and was red at the landing.
 ## `an-idle-session-is-woken-once-per-stretch-of-new-work-and-never-by-its-own-checkpoint`
 
 **`idle-autosave.sh` wakes a session (exit 2, message on stderr) only after
-`QQ_IDLE_AUTOSAVE_DELAY` seconds of uninterrupted transcript quiet AND only when the session has
-had genuine user activity since its last checkpoint — where a rewake delivery, slash-command
-scaffolding and the session's own command-position `qq` write are never genuine activity — and a
-newer arm of the same session stands the older one down by its stored PID alone.**
+`QQ_IDLE_AUTOSAVE_DELAY` seconds of uninterrupted transcript quiet AND only when the session said
+something new — a user prompt, never a tool result, a rewake delivery or slash-command scaffolding —
+since its own last checkpoint, where every way the session can checkpoint counts as one (a `qq`
+write verb, as the CLI's own dispatcher derives them, run in any command position bash gives it,
+or an MCP `update_head` / `qq` call whose structured verb is one) and nothing else does, a baseline
+lost from the state dir being recovered from the session's own transcript rather than reset to 0;
+and a newer arm of the same session stands the older one down by its stored PID alone, signalling
+it only when that PID is the timer that wrote the pid file.** (Amended 2026-11-23 for the idle-autosave series part 2,
+items 3a10cd1-12 and -14.)
 
 *Instance that earned it:* the hook's two measured failures in use:
 at a 3300 s delay Claude Code's idle compaction (54m19s–55m24s of quiet, 24 of 24 records,
 2026-10-23) wrote the transcript first and reset the quiet clock, so the autosave lost the race 22
 of 24 times; and a bare `/clear` injected scaffolding records that were counted as activity, so a
-cleared session woke hourly only to decline.
+cleared session woke hourly only to decline. Then the idle-autosave series (2026-11-14, second brief comparison
+on `3a10cd1`): a woken turn that READ its HEAD before declining added a tool_result record that
+was counted, so an idle session was woken about hourly for nothing ("cannot loop" was false); an
+MCP read whose topic held a write-verb word (`renewal`) counted as a checkpoint and suppressed the
+wake for real work; `QUINTESSENCE_DIR=x qq update`, `~/bin/qq update`, a write after `if`/`then`,
+and `qq essence`/`save`/`compact`/`delete`/`rm` were not seen as checkpoints; and a kill during the
+rebaseline left an empty baseline read as 0. Its part 2: the 2-day tidy deleted `act-<sid>` and
+`armstamp-<sid>`, so a session resumed after more than two days took the first-arm path at baseline
+0 and was woken once with nothing new (A1 N3); and the supersede signalled any live PID whose
+cmdline held `idle-autosave`, so a stale pid file whose PID was reused by another session's timer
+or a `vim idle-autosave.sh` killed that process (D2 finding 4, probe `p3-supersede.sh`).
 
 - Site derivation: the fire is the single `exit 2` after the poll loop in `idle-autosave.sh`; the
-  gate is `cur > base` over `actcount` (one boolean per user record); the rebaseline is
-  `own_checkpoint_since`, which reads the session's own transcript through `quote-mask.py` (the
-  bash-aware, length-preserving mask) and anchors `qq <write-verb>` to command position; supersede
-  reads `timer-<sid>.pid` and verifies `/proc/<pid>/cmdline` before signalling. Class sweep: the
-  hook signals no process by name or pattern anywhere.
+  gate is `cur > base` over `actcount` (one boolean per user-type record; a record whose content
+  is only `tool_result` blocks is false); the rebaseline is `own_checkpoint_since`, which reads the
+  session's own transcript: Bash commands through `quote-mask.py` (the bash-aware,
+  length-preserving mask) with `qq <write-verb>` anchored to command position (after a separator
+  or `(`, any run of reserved words, prefix commands and `NAME=value` assignments, the binary bare
+  or path-qualified), MCP calls by tool name `mcp__<server>__update_head` / `mcp__<server>__qq`
+  and the latter's `args[0]`; the write verbs are the one `WRITE_VERBS` list both matchers read.
+  Every state-file write goes through `put` (temp + rename), the activity count taken before it.
+  A missing `act-<sid>` or `armstamp-<sid>` (first arm, the tidy, a moved state dir) takes
+  `recovered_baseline`: `actcount` up to the later of the session's last own checkpoint
+  (`own_checkpoints`, the same matcher) and its last own wake delivery (a user record holding
+  `WAKE_MARK`, the fire message's own words). Supersede reads `timer-<sid>.pid` and signals only a
+  live PID whose `/proc/<pid>/cmdline` names idle-autosave AND whose start (`/proc/<pid>/stat`
+  starttime + `/proc/stat` btime) is no later than the pid file's mtime: the timer writes that file
+  itself while alive, and two live processes never share a PID, so such a process is the writer.
+  Class sweep: the hook signals no process by name or pattern anywhere; its one `kill` is this one.
 - Checks: `tests/test-idle-autosave.sh` cases (a)–(h) (fixture transcript, DELAY=1/POLL=1; the
-  clock-reset case runs DELAY=4); `tests/test-setup-wire.sh` pins that `--wire-claude` emits
-  `async`/`asyncRewake`/`timeout`/`rewakeMessage` and is idempotent.
+  clock-reset case runs DELAY=4); `tests/test-idle-autosave-checkpoint-recognition.sh` (1)–(5)
+  (producer-shaped tool_result and MCP tool_use records; the reads that are not checkpoints and
+  the write forms that are; a kill inside the rebaseline's count); `tests/py/test_idle_autosave_write_verbs.py`
+  derives the CLI's write verbs from `qq`'s dispatcher (a verb whose handler calls
+  `quintessence.write`, less `reindex`/`check`, named with the reason) and fails when
+  `WRITE_VERBS` differs; `tests/test-setup-wire.sh` pins that `--wire-claude` emits
+  `async`/`asyncRewake`/`timeout`/`rewakeMessage` and is idempotent;
+  `tests/test-idle-autosave-timer-settings.sh` (4) (no state: the last record a checkpoint, or a
+  delivery built from the text a real fire writes, gives no wake; a prompt after either wakes; end
+  to end through the 2-day tidy) and (5) (a live idle-autosave-named PID that started after the pid
+  file was written survives; the session's own older timer is still superseded).
+- Not covered: the rewake delivery's literal text (`Stop hook feedback`) and the MCP record shape
+  are taken from the producer's documented form, not from a captured transcript of this product's
+  server; `put`'s rename (as against the count-before-write ordering, which (5) pins) closes a
+  window of one `printf` and has no test. The start-time check is whole seconds (btime is), so a
+  PID reused within about a second of the pid file's write would still be signalled; the timer
+  lives at least POLL after writing it, so that needs a kill from outside inside that second. Where
+  `/proc` cannot be read nothing is signalled, and the older timer stands down at its next poll.
+
+## `every-idle-autosave-setting-fires-as-configured-or-is-refused-where-the-operator-sees-it`
+
+**Every `QQ_IDLE_AUTOSAVE_DELAY`/`QQ_IDLE_AUTOSAVE_POLL` setting `idle-autosave.sh` accepts fires as
+configured before the hook entry's timeout can kill it — at DELAY of continuous quiet, or, when
+transcript writes that are not a turn keep restarting that clock, at the hook's own deadline,
+which is at least DELAY after the Stop — and every setting it cannot honour (outside config.py's
+`int` grammar as `_qq_int_key` reads it, a POLL of 0, more than 9 digits, a DELAY + POLL the timeout
+cannot hold) is refused where the operator
+sees it: the Stop arms nothing and exits 2 at once naming the key, the value, the layer and the
+reason, once per session per reason, and `setup.sh --wire-claude` prints the same refusal; the
+timeout setup.sh writes follows the configured DELAY/POLL, and the hook is told it.**
+
+*Instance that earned it:* the idle-autosave series (2026-11-14, second brief comparison on `3a10cd1`): the hook
+entry's timeout was a fixed 3600 that `setup.sh` wrote back over a raised one on every run, so a
+DELAY near 3600 was killed silently and CONFIG.md's "keep the timeout above this" could not be kept
+(3a10cd1-7; D1 5, D2 6: entry 7200 + DELAY 5000 → reset to 3600); the timeout ran from the Stop
+while the quiet clock restarted on any write, so a non-turn write late in the stretch let the
+timeout kill the timer first (-8; D1 6, `timeout 3.6` with a touch at 1.2 s: rc 124); `3000s` /
+`50m` made the `[ -ge ]` test error on every poll and the hook never fired, saying nothing (-9);
+and POLL=0 spun a core for the whole delay while POLL=x wrote 3685 `sleep` errors (-10; D2 5).
+
+- Site derivation: the settings reach the hook at one place, the `DELAY=`/`POLL=` reads through
+  `_qq_int_key` after `qq-config.sh` is sourced (a refusal there is kept as the key's reason, not
+  read as a number), and are used in three: the poll loop's `sleep`, its quiet test and its
+  deadline. All three sit after the REFUSE block, the hook's only path to the ARM block, so the
+  grammar/range check (`settings_refusal`, which `--required-timeout` also runs) and the fit check
+  bind every use. The timeout reaches the hook from the entry's command (`--timeout N`, legacy
+  3600 when absent); its writers are `setup.sh`'s `_idle_timeout` (from `--required-timeout`) and
+  `hooks/hooks.json`. The kill it guards against is Claude Code's, counted from the Stop, so
+  `deadline = START + TIMEOUT - MARGIN` with `START` taken first thing.
+- Checks: `tests/test-idle-autosave-timer-settings.sh` (1) (`3000s`, `50m`, file-sourced `3s`
+  naming the config file, POLL `0` and `x`, empty, `-5`: exit 2 at once, a few lines, nothing
+  armed; the same refusal silent at the next Stop, a different one said; `02`/`01` and `08`/`09`
+  read as decimal and fire), (2) (DELAY 20 under `--timeout 10` and DELAY 3600 with no `--timeout`
+  refused; a fitting DELAY fires; `--required-timeout` prints 5600 for 5000/60 and 3600 at the
+  defaults and refuses POLL 0; hooks.json's `--timeout` equals its `timeout`), (3) (writes every
+  2 s under `--timeout 10`, DELAY 4: fires at the deadline, rc 2 within 9 s, where the base was
+  killed, rc 124; a user record appended since the arm: stands down, rc 0, pid file removed);
+  `tests/test-setup-wire.sh` idle cases (DELAY 5000 → 5600; a 7200 kept, said, and a no-op re-run;
+  a legacy 3600 raised to 5600 and said; `3000s` printed as `✗ idle-autosave: …` with the default
+  timeout written; each run in a scratch HOME and config file).
+- Not covered: Claude Code's own handling of `timeout` on an async hook (that it kills at the
+  entry's `timeout` counted from the Stop) is taken from the reviewers' probes, which stood in
+  `timeout(1)` for it, not from a capture. At the deadline a turn is recognised by any user-type
+  record past the arm's last line; a turn that began and whose Stop hook failed leaves this timer
+  standing down with no successor. A refusal is seen by the session (exit 2) and by setup.sh.
+  `qq doctor` and `qq config set` apply the number grammar to these keys
+  (a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only); the hook's range checks
+  (POLL of at least 1, the 9-digit cap, the fit against the timeout) are the hook's alone, so
+  `qq config set QQ_IDLE_AUTOSAVE_POLL 0` is accepted there and refused at the next Stop.
 
 ## `the-quote-mask-reads-heredoc-bodies-as-bash-reads-them`
 
@@ -671,8 +790,10 @@ a user who set `QQ_IDLE_AUTOSAVE_DISABLE=1` in the config file while a session w
 still woken once more, up to ~50 minutes later (review round 2, probe-disable-r2.sh P3: rc 2).
 
 - Site derivation: every path in `idle-autosave.sh` from arming (`echo "$$" > "$pidf"`) to the
-  `exit 2` passes through the poll loop's one `break`, so the loop body's check after each `sleep`
-  is the one site; the start-of-hook disable exit uses the same `disabled_now`.
+  `exit 2` passes through one of the poll loop's two `break`s (quiet for DELAY, or the deadline;
+  amended for the idle-autosave series part 2), both after the loop body's check that follows each `sleep`, so that
+  check is the one site; the start-of-hook disable exit uses the same `disabled_now`. The refusal
+  `exit 2` (a setting the hook cannot honour) comes after the start-of-hook disable exit.
 - Check: none yet — certify pending.
 
 ## `digest-order-is-the-same-on-every-host`
@@ -880,20 +1001,71 @@ fix-review 20261102T222427Z F1. `test_a_directory_wearing_a_temp_name_is_not_lis
 asserted `"refused"` absent from a report that lists absolute fixture paths, so it was red under
 any TMPDIR holding `refused`, and the grep below could not see an `assertNotIn(word, output)`.
 
-- Site derivation (since the second instance): `python3 tests/review-instruments/scratch-name-oracle-probe.py`
-  — it runs the whole python suite as `tests/test-py.sh` does, with `assertIn`/`assertNotIn`
-  wrapped, and at every call whose container holds the scratch root it evaluates the membership
+*Third instance, which was in the derivation and not in a test:* fix-review 20261106T104358Z F1.
+The probe named below, as committed at bfc2d41, reported 0 sites, exit 0, at a tip where the class
+had 85 members by the certify's count. It ran the suite through a bare `TextTestRunner`, which applies no warnings
+filter, so `test_search.py`'s `assertNotIn("produced 0 chunks", err.getvalue())`, whose stderr
+holds the root only through a ResourceWarning, never reached it, though that test is red under
+`python3 -m unittest` with `TMPDIR=.../x-produced 0 chunks-x`. And it reported a call only
+when renaming the root two ways changed the answer, which for an `assertIn` happens only on a run
+where the assertion has already failed, so the "asserted present in" half was invisible.
+
+- Site derivation (since the third instance): `python3 tests/review-instruments/scratch-name-oracle-probe.py`
+  — it runs the whole python suite through `unittest.main` with the argv of `tests/test-py.sh`'s
+  `python3 -m unittest discover -s tests/py -p 'test_*.py' -v`, so discovery and the warnings
+  setup are that program's, with `assertIn`/`assertNotIn` wrapped. A call is a site when its
+  container is a str or bytes holding the scratch root (as given or as its realpath) and its
+  member is a fixed word: no `/`, no newline, not the root, and no run of 12+ hex digits (taken
+  as a per-run nonce). With the root renamed to carry such a member the membership is true
+  whatever else the text says, so an `assertNotIn` site goes red under that name and an
+  `assertIn` site cannot fail there, and both are reported on a passing run. At 4c66777, on the
+  author's host (1342 tests, 3 skipped): 65 sites in 20 files, 64 `assertIn` and one
+  `assertNotIn` (`test_search.py:1509`). The certify's two-root rerun
+  (`certify-scratch-name-oracle.py`, on the unlanded branch of fix round 20261106T111005Z) reported
+  85 rows at the same tip, keyed by test id, over 68 distinct call sites. Those are the probe's
+  65 plus three whose member carries a newline (`test_authgate.py:333`, `:334`,
+  `test_refsresolve.py:280`).
+- Check (since the third instance): `python3 tests/review-instruments/scratch-name-oracle-probe.py --self-test`,
+  which runs its planted cases through the same `unittest.main` path. It must report exactly an
+  `assertNotIn` and two passing `assertIn`s of fixed words over a root path, and an `assertNotIn`
+  over a captured stderr that holds the root only through a ResourceWarning, and not a path-free
+  container or a nonce member. Red at bfc2d41 with each mechanism of the fix reverted alone: the
+  bfc2d41 runner (discover plus a bare `TextTestRunner`) misses the warning case, and the bfc2d41
+  two-renamings decision misses both `assertIn` cases. The whole probe at 4c66777 is exit 0 with 0
+  sites as committed at bfc2d41, and exit 1 with the 65 sites above after the change. Those sites
+  were the class, unfixed on this mainline until the fix below.
+- Fix and gate (fix round 20261106T111005Z, certify 20261106T103903Z NOT HELD at bfc2d41): each
+  site's container is read through `unrooted()` in `tests/py/_scratchroot.py`, which replaces every
+  spelling of TMPDIR, and the `mkdtemp` name directly under it, with `<scratch>/<fixture>`. The
+  sites were rewritten by an AST pass over the certify's VIOLATION lines, not from a hand-list.
+  The gate is `bash tests/test-certify-scratch-name-oracle.sh`, which drives
+  `tests/review-instruments/certify-scratch-name-oracle.py`: it wraps `assertIn`/`assertNotIn`
+  (record only), runs `tests/py` under one scratch root, then re-runs the recorded tests under a
+  second root; a site is a call whose container (a string, or a collection of strings) still
+  carries the root and whose needle is the same in both runs. It is a `tests/test-*.sh` suite, so
+  `tests/run.sh` runs it. Red at bfc2d41 (85 violations, the check carried with the fix not
+  applied). The fix round's own landing gate found four more sites in `test_ask.py`'s
+  recency-signal tests (`newest-update:` and the update line, over evidence text that names the
+  fixture path), which its rewrite had not reached, and a fifth in
+  `test_sync_assurance_counts_certify.py:184` (`assurance`, over a refusal naming the fixture
+  path), a test that reached main after the fix round was cut; they read through `unrooted()` too,
+  and the gate exits 0 after the change. `tests/py/test_scratchroot.py` pins the helper: replacing nothing
+  fails 4 of its tests, and keeping the fixture name fails 3.
+- Site derivation (second instance, superseded by the one above): the same probe as committed at 8e93495
+  — it ran the python suite with `assertIn`/`assertNotIn`
+  wrapped, and at every call whose container holds the scratch root it evaluated the membership
   twice: with the root replaced by a neutral name, and by a name carrying the member. A call
-  whose two answers differ is a site. It quantifies over the calls the suite executes (1342
+  whose two answers differed was a site. It quantified over the calls the suite executes (1342
   tests, 3 skipped, on the author's host at 8e93495), so a skipped test's sites are not seen, and it
-  exempts a member carrying 12+ hex digits as a per-run nonce. At 8e93495 it reported nine
+  exempted a member carrying 12+ hex digits as a per-run nonce. At 8e93495 it reported nine
   sites: `test_reclaim_legacy_temps.py` (`refused`, `Is a directory`, `Nothing to do`),
   `test_dispatcher.py` (`LEGACY-CALLED`, three calls), `test_admin.py` (`git author identity not
   configured`), `test_atomicio.py` (`temp-name room`), `test_remote_policy_startup.py` (`not
   found`). The reclaim, admin, atomicio and remote-policy sites now read the output with the
   fixture root replaced; the dispatcher's tripwire word carries a per-run `uuid4` nonce.
-- Check (since the second instance): the probe above, exit 1 and nine sites red at 8e93495, exit 0
-  after the change; its `--self-test` reports a planted path site and not a path-free one or a
+- Check (second instance): the probe then, exit 1 and nine sites red at 8e93495, exit 0
+  after the change (a 0 the third instance shows was blind to `assertIn` and to warning-carried
+  text); its `--self-test` then reported a planted path site and not a path-free one or a
   nonce. And each of the five files run under a TMPDIR named after each of the seven words: red
   at 8e93495 for every word (the `LEGACY-CALLED` directory: 3 failed; each other: 1 failed),
   green after the change. Mutations, each red with the change: the reclaim tool listing a
@@ -916,15 +1088,96 @@ any TMPDIR holding `refused`, and the grep below could not see an `assertNotIn(w
   Mutations, each red alone: the test writes `early.md` instead of `late.md` (1 failed, so the
   basename oracle still sees the file's absence); the redact file lists a slug other than the
   nonce (2 failed).
-- Not covered, on purpose: no gate enforces the shape. The probe takes about five minutes, the
-  length of the python suite itself, and `tests/run.sh` does not run it; it is re-run by hand.
-  It does not see a plain `word in text` outside an assert call, a membership wrapped in
-  `assertTrue`, or a container naming the root by a symlinked spelling it did not resolve. In
+- Gate HOME layouts (ledger N2): `tests/test-certify-scratch-name-oracle.sh` runs the instrument twice,
+  once as the host has it and once with `HOME=/nonexistent-qq-scratch-oracle-home-<pid>` (a path
+  that shares no leading directory with TMPDIR and is never created; `QQ_CHECK_HOME` overrides it).
+  On a host where HOME and TMPDIR share a leading directory, reverting `a2f64ea` read green in the
+  first run; it is red in the second, on `test_ask.py` (the recency-signal assertions).
+  Runtime cost: the gate now runs the python suite four times in all (two per layout); measured
+  on a loaded host, the one-layout gate took 527 s (8m47) and the two-layout gate 675 s (11m15).
+  Controls: at main both layouts read 0 sites; a planted `assertIn('fixture', <tmpdir path>)` test is
+  red in both. Under the distinct HOME a few unrelated python tests (the export recipe's, and
+  two recency-signal ones) fail in the instrument's own suite run; the verdict does not read the
+  suite's exit, and they fail identically at main.
+- Not covered, on purpose: the gate above takes about 3.5 minutes per layout, because it runs the python
+  suite again; the probe is still re-run by hand. Neither layout sees a root that reaches the text
+  re-encoded (case-folded, shell-quoted, JSON-escaped), nor one spelled relative to another
+  directory the check does not vary (only TMPDIR and HOME are varied), nor a
+  call in a skipped test. `unrooted()` keeps every name below the fixture directory, because those
+  names are the test's own and fixed, not ambient. (Superseded: "no gate enforces the shape" held
+  until the fix above.) The probe
+  does not see a plain `word in text` outside an assert call, a membership wrapped in
+  `assertTrue`, or a container naming the root by a symlinked spelling it did not resolve. It
+  exempts a member carrying a newline or a `/`, which a directory name built for normal use does
+  not hold; the certify's rerun counts the three newline members. It reads only str/bytes
+  containers, because `in` over a collection is equality and a member with no `/` cannot equal an
+  element naming the root. It sees text that `tests/test-py.sh` produces under `unittest.main`'s
+  warnings setup, and none that a `-W` or `PYTHONWARNINGS` given to only one of the two would
+  produce. In
   `test_reclaim_legacy_temps.py` the `Is a directory` assertion in the `--dir` test does not go
   red when the tool lists a directory again (the directory has no sibling there, so `--delete`
   does not claim it); that weakness predates this change and is not this sentence's. In production the redaction matcher's substring rule is applied to a HOME-relative
   path, and whether it should stay a substring rule is the open redaction-scope question in
   `_filter_redacted`'s docstring, not something this test change decides.
+
+## `the-scratch-name-oracle-probe-reports-every-call-the-suite-makes-with-a-fixed-word-over-the-root`
+
+**Run over `tests/py`, `tests/review-instruments/scratch-name-oracle-probe.py` reports every
+assertIn or assertNotIn call that `tests/test-py.sh`'s run of the suite makes with a fixed word
+as its member and a str or bytes container holding the scratch root, whichever of the two
+methods it is, and whether the root reached that text through a program's output or through a
+warning.**
+
+*Instance that earned it:* fix-review 20261106T104358Z F1, told in full as the third instance of
+`a-test-oracle-over-paths-does-not-read-the-scratch-directory-name` above. The probe as
+committed at bfc2d41 was that row's derivation and reported 0 sites, exit 0, at 4c66777, where
+there were 65.
+
+- Site derivation: the calls themselves, derived by a second instrument that shares none of the
+  probe's runner or decision code: fix round 20261106T111005Z's
+  `certify-scratch-name-oracle.py` two-root rerun, as kept on that round's unlanded branch. At
+  4c66777 it found 68 distinct call sites, which are the probe's 65 and three whose member holds
+  a newline. Those three are outside "a fixed word" (the probe's stated exemption above).
+- Check: `python3 tests/review-instruments/scratch-name-oracle-probe.py --self-test`. It is red at
+  bfc2d41 with each mechanism reverted alone: the bare-`TextTestRunner` runner misses the
+  warning-carried case, and the two-renamings decision misses both passing `assertIn` cases.
+  It is green after the change.
+- Not covered: the self-test plants cases and does not run `tests/py`. The whole-suite agreement
+  with the second instrument was seen once, by hand, at 4c66777. No gate runs either instrument.
+
+- Fix round 20261106T140215Z: certify 20261106T133501Z found this sentence NOT HELD at 2b8422fd
+  (8 of 24 planted sites missed: those whose child program imports the engine from a cwd outside
+  it). Its class is the row below; its check, `tests/test-certify-scratch-name-oracle-probe.sh`,
+  is carried and is green after that fix.
+
+## `the-scratch-name-oracle-probe-runs-the-suite-in-the-environment-test-py-sh-gives-it`
+
+**`tests/review-instruments/scratch-name-oracle-probe.py` runs the suite by running
+`tests/test-py.sh` itself, so every test it observes, and every child process that test spawns,
+sees the cwd and environment test-py.sh gives the suite, and no copy of those settings is kept in
+the probe.**
+
+*Instance that earned it:* certify 20261106T133501Z of the row above. At 2b8422fd the probe
+re-created test-py.sh's settings by hand (cwd, scratch `QQ_CACHE`, unset
+`CLAUDE_CODE_SESSION_ID`) and missed `PYTHONPATH=$ENGINE`, which test-py.sh exports to every
+child. A test whose child imported the engine from a cwd outside it failed under the probe, so
+its sites were never reported. Latent over the real `tests/py` (1342 tests, 137 calls, 65 sites
+with or without the fix, measured at 2b8422fd and again after it).
+
+- Site derivation: `grep -nE '^\s*(export|unset|cd|: "\$\{)|[A-Z_]+=.*python3' tests/test-py.sh`
+  lists the settings test-py.sh makes. The probe binds all of them, and any added later, by
+  construction: it puts a `python3` shim first on PATH, runs `bash tests/test-py.sh`, and runs the
+  suite inside the process test-py.sh's own `python3 -m unittest` call starts. The shim leaves
+  PATH before any test runs. A test-py.sh whose python3 call is not `-m unittest` is refused
+  (exit 2), and so is one that never calls python3.
+- Check: `tests/test-certify-scratch-name-oracle-probe.sh` (the certifier's 24-site fixture)
+  and case (6) of `python3 tests/review-instruments/scratch-name-oracle-probe.py --self-test`
+  (a child importing a throwaway engine, under a copy of this tree's test-py.sh). Both are red at
+  05a24c4, which is the check carried with no fix. Case (6) is also red with only the outer mode
+  reverted to the in-process run. Both are green after the fix.
+- Not covered: interpreter flags on test-py.sh's python3 call other than `-m unittest` are refused
+  rather than honoured. A TESTNAME run swaps test-py.sh's discover arguments for the names, in
+  the same environment.
 
 ## `a-reader-that-closes-early-ends-every-entry-point-with-141-and-no-message`
 
@@ -948,7 +1201,7 @@ both). `qq` was the only entry point that handled EPIPE at all, and none flushed
   in the check; a `.py` file that does not parse is an error, not a skip). Until 2026-11-05 the
   derivation kept an extensionless file only with `python` in its shebang, so the MCP servers
   (`#!/usr/bin/env -S uv run --script`) fell outside it and it derived fewer than this line said
-  (fix-review 20261105T123503Z, N1). At this tree that is 15 files: the repo-root scripts, the
+  (fix-review 20261105T123503Z, N1). At this tree that is 14 files: the repo-root scripts, the
   two `qq-*-mcp` servers and `tools/*.py`. The number is held to the derivation by
   `test_the_register_states_the_derived_count`, so adding or losing an entry point moves both.
 - Check: `tests/py/test_pipeexit.py`. `TestEveryEntryPointEndsThroughPipeexit` derives the entry
@@ -1069,3 +1322,383 @@ from the walk would skip it silently. None exists at `889f248`; this keeps it so
   checkout's row goes red, listing every tracked file).
 - Not covered: `.git/info/exclude` and `core.excludesFile`, for the walk's reason.
 
+## `no-file-object-the-package-opens-is-left-without-a-name-to-close-it`
+
+**No file object the `quintessence/` package opens — the result of any call that returns one
+(builtin `open`, any `.open` but `os.open`, `io.FileIO`, `io.open_code`, `os.fdopen`, `os.popen`,
+`tempfile.TemporaryFile` / `NamedTemporaryFile` / `SpooledTemporaryFile`, `GzipFile` / `BZ2File` /
+`LZMAFile`, `urlopen`, `.makefile`, a called `partial` of an opener, a name the file binds to an
+opener) or the pipe attribute of a `subprocess.Popen(...)` call — is the receiver of a method call,
+an argument of another call, the iterable of a `for` or comprehension, or a bare expression
+statement.**
+
+*Relies on:* the form census of `no-file-object-any-shipped-python-file-opens-is-left-without-a-name-to-close-it`
+(`CLASSIFIED_FORMS` in `tests/py/test_no_unbound_file_object_shipped_python.py`), whose corpus
+holds every package file. The walk above reads only the positions this sentence names; an opener
+in any other position (`yield from open(p)`, `print(*open(p))`, `[*open(p)]`) is red there and
+not here (first-contact review 20261109T050553Z note 1). Removing that census as redundant with
+this row would leave those positions unguarded.
+
+*Instance that earned it:* fix-review 20261108T080709Z (finding 1): `qq doctor` read CONTRACT.md
+as `open(cf, ...).read()` in `admin.doctor`, the same shape 1b43d57 fixed in `search.py`. The
+handle is closed only when the interpreter collects it, so a user running `qq doctor` under
+`python -X dev` or `-W error::ResourceWarning`, or on a non-refcounting interpreter, met an
+unclosed-file warning or a held descriptor from the shipped command.
+
+- Site derivation: `unbound_openers` in `tests/py/test_no_unbound_file_object.py`, an AST walk of
+  every `quintessence/*.py` that names each file-opening call that is the `.value` of an
+  `ast.Attribute` or a positional or keyword argument of an `ast.Call`. At 8a42d89 it named
+  `admin.py:163` and nothing else; at 1b43d57^ it also names `search.py:404`. A `with`-guarded
+  open, a named one and a returned one are out of the class, because a caller can close each.
+  The sentence is scoped to the package: the same walk names `tools/topology_scan.py:268`, which
+  is outside it.
+- Check: `tests/py/test_no_unbound_file_object.py`. The walk over the package names nothing; a
+  planted `open(p).read()`, `json.load(open(p))` and `os.fdopen(fd).read()` are named while a
+  `with`-guarded, a named and an `os.fdopen(os.open(...))` open are not; `admin.doctor` over a
+  scratch CONTRACT.md reports the version and raises no ResourceWarning naming CONTRACT.md on the
+  warning or the unraisable channel. Red at 8a42d89, with the fix in `admin.py` reverted: the walk
+  names `quintessence/admin.py:163` and the doctor case records `unclosed file ... CONTRACT.md`,
+  under pytest and unittest alike.
+- *Amendment 2026-11-09 (widening, directions above unchanged):* the same walk also names an
+  opening call that is the iterable of a `for` statement or of a comprehension / generator
+  expression (`for ln in open(p)`, `[l for l in open(p)]`) and one that is a bare expression
+  statement (`open(p)`). Fix-review 20261108T105748Z note 1 recorded these three shapes as passing
+  the check. The test's parametrised cases plant each (red before the walk change: 9 positive cases
+  fail); the walk over the tree names nothing.
+- *Amendment 2026-11-10 (widening; the bold sentence now states the 2026-11-09 positions and the
+  opener set):* fix-review 20261109T110743Z notes 1-2 measured eight leaking opener forms passing
+  both this walk and the census (`opener-identity-probe.py`, retained in that run's deliverables).
+  The opener set is now `OPENER_NAMES` in `tests/py/test_no_unbound_file_object.py`, derived from
+  the stdlib namespace and not from the corpus: every public `io.IOBase` subclass and every public
+  function named `*open*`/`*file*`/`*popen*` of io, os, tempfile, codecs, tokenize, gzip, bz2, lzma,
+  tarfile, zipfile, socket, pty, webbrowser, shelve, dbm, wave and urllib.request is either in it or
+  in `NOT_OPENERS` with its reason, and `test_opener_set_decides_the_stdlib_namespace` re-enumerates
+  them. A whole-stdlib sweep (`stdlib-file-object-openers.py`, 272 importable modules, python
+  3.13.5; retained with its output in the deliverables of the run that authored this) found no other
+  public opener: its other hits are private modules, platform log streams, and functions that take or
+  name a file rather than return one. Beyond the set, `opener_aliases` reads `op = open`,
+  `rd = functools.partial(open, p)` and `from io import open as iopen`, a called
+  `partial(<opener>, ...)` is an opener, and `Popen(...).stdout` / `.stdin` / `.stderr` is a file
+  object. Planted fixtures: 25 openers x 7 positions named, x 2 closable shapes not named. Red with
+  the walk reverted to 236c600's predicate: 161 walk subtests (23 openers x 7 positions; the builtin
+  `open` and `os.fdopen` rows stay green, the seen-form controls) and 23 census subtests. Each
+  mechanism mutated alone reds its own rows: the name set cut to `open`/`fdopen`, the alias pass,
+  the partial rule, the Popen-pipe rule. The walk over the tree still names nothing.
+
+## `no-file-object-any-shipped-python-file-opens-is-left-without-a-name-to-close-it`
+
+**No file object that any shipped python file (the `quintessence/` package, `tools/`, or an
+extensionless entry point) opens — the result of any call that returns one (builtin `open`, any
+`.open` but `os.open`, `io.FileIO`, `io.open_code`, `os.fdopen`, `os.popen`,
+`tempfile.TemporaryFile` / `NamedTemporaryFile` / `SpooledTemporaryFile`, `GzipFile` / `BZ2File` /
+`LZMAFile`, `urlopen`, `.makefile`, a called `partial` of an opener, a name the file binds to an
+opener) or the pipe attribute of a `subprocess.Popen(...)` call — sits anywhere but as the item of a
+`with`, the value of an assignment, or a return value.**
+
+*Instance that earned it:* the walk that earned the package-scoped row, run over the shipped tree
+outside `quintessence/` at 8a42d89, named exactly one site: `tools/topology_scan.py:268`, where
+`main()` read every file of the store as `txt = open(path, ...).read()` inside its per-file
+`try:`/`except OSError` block. The package row named that line in its own site derivation and
+could not reach it, because its sentence stops at the package boundary — which is the shape of the
+miss this row exists to close. The handle is closed only when the interpreter collects it, and
+this loop runs once per store file: a `topology_scan` run under `python -X dev` prints one
+ResourceWarning per file, and on a non-refcounting interpreter it holds one descriptor per file
+until collection, which on a large store is an `OSError: [Errno 24] Too many open files` from the
+middle of a scan the user asked for a picture of.
+
+*Why a new row and not a widened sentence:* `no-file-object-the-package-opens-is-left-without-a-name-to-close-it`
+quotes the narrow scope in its own text ("the sentence is scoped to the package"), and a certify for
+it was already queued against that sentence at the time of writing (`pre_fix` 8a42d89, `post_fix`
+21bafcb). Widening a sentence a pending certify quotes verbatim would have that certify certify
+words nobody wrote. Widening is the right move when an instance arrives with nothing in flight
+(`a-test-oracle-over-paths-does-not-read-the-scratch-directory-name` grew from hit paths to any
+output naming paths the same way, above);
+here the two sentences stand together, the wider one subsuming the narrower, and the check below
+asserts the subset relation so no file can fall between them.
+
+- Site derivation: `shipped_python()` in
+  `tests/py/test_no_unbound_file_object_shipped_python.py` — `_treefiles.engine_files` (the tracked
+  set in a checkout, the ignore-aware walk in an export) minus `tests/`, filtered by
+  `test_assurance_counts._is_python_source` (extension OR shebang, so `qq`, `qq-ask`, `qq-search`,
+  `qq-search-mcp` and `qq-remote-mcp` are in and `qq-lib.sh` is not) — walked with the package row's
+  own `unbound_openers`. 47 files at fd16978 (30 of them the package), one hit
+  (`tools/topology_scan.py:268`), nothing unparseable. A second walk classifies the parent node of
+  every opening call in the corpus: at fd16978, 69 `with`-guarded, one named (`atomicio.py:413`,
+  `fh = os.fdopen(fd, ...)` with the close in a `finally`), one returned (`httpdirect.py:25`, whose
+  docstring says the caller gets a context manager) and the one bare temporary — so the corpus
+  contains no form the check has not looked at.
+- Check: `tests/py/test_no_unbound_file_object_shipped_python.py`. The corpus is the corpus (entry
+  points named, `tests/` and non-python not); the package row's population is a subset of it; every
+  opening call sits in a classified form, with a floor of 40 calls so a derivation that stopped
+  matching the tree fails instead of going quietly green; the shipped shape (`txt = open(path,
+  ...).read()` under a `try:`) is named when planted; and the walk over the corpus names nothing.
+  Red at fd16978 with the fix reverted: both the corpus walk and the form census name
+  `tools/topology_scan.py:268`, under pytest and unittest alike.
+- Not covered, on purpose: `tests/` (a test that plants the shape is what a test of the walk looks
+  like — the package row excludes it for the same reason); python written inside a shell here-string
+  or a `python -c` argument in `tests/*.sh`, which no AST walk of a `.py` file can see; and anything
+  the shared grammar does not call an opener — an alias (`op = open`), `os.open` (an int descriptor,
+  excluded deliberately), `tempfile.NamedTemporaryFile`, `getattr(io, "open")`. The same limits the
+  package row lives with, now over 47 files instead of 30. *(Superseded 2026-11-10 for the alias and
+  `NamedTemporaryFile`, which the opener set now reads; see the amendment below.)*
+- *Amendment 2026-11-09 (widening, directions above unchanged):* the corpus walk is the package
+  row's `unbound_openers`, so it also names a `for`/comprehension iterable opener and a bare
+  `open(p)` statement; `tests/py/test_no_unbound_file_object_shipped_python.py` plants each.
+- *Amendment 2026-11-10 (widening; the bold sentence now states what the form census asserts,
+  which has always been the stricter of this row's two checks):* the census reads the package walk's
+  `is_file_object_expr` with the module's `opener_aliases`, so it counts every opener of the widened
+  set (the package row's amendment of this date): 76 opening expressions in the 47-file corpus at
+  236c600, 74 `with`-guarded, one named, one returned — the four new ones are `httpdirect.urlopen`
+  sites, all `with`-guarded. `test_the_census_sees_every_opener_and_classifies_its_closable_shapes`
+  plants a receiver of each of the 25 fixtures (counted `Attribute`, unclassified) and its
+  `with`-bound and named-and-closed shapes (classified); red with the walk reverted (23 openers).
+- Not covered, on purpose, as of 2026-11-10 (both rows; the walk has no types): `getattr(io,
+  "open")` and any other opener reached dynamically; an alias bound other than by a plain `name =`
+  or an `import ... as` (`op: Callable = open`, `a, b = open, x`, a default argument); a function of
+  this tree that returns an open handle, unless its name is in the set (`httpdirect.urlopen` is, by
+  name; a helper `def load(p): return open(p)` called as `load(p).read()` is not); `from os import
+  open` used as bare `open` (read as the builtin, the strict side); the stdlib's wrappers of a
+  stream the caller already holds (`io.TextIOWrapper`, `io.Buffered*`, `codecs.EncodedFile`), the
+  in-memory `BytesIO`/`StringIO`, and every callable `NOT_OPENERS` lists with its reason;
+  `HTTPConnection.getresponse()` and `TarFile.extractfile()`, whose result is a view on a handle the
+  named connection or archive owns; and a `subprocess.Popen` object itself, which is not a file
+  object (`Popen(c).wait()`). Methods are not in the namespace enumeration, so `.open`, `.makefile`
+  and the Popen pipe attributes were decided by hand. Kept on the strict side, not exempted: any
+  `.open` is an opener, so `webbrowser.open(url)` as a bare statement is named although it returns
+  a bool (`test_strict_side_any_dot_open_is_an_opener`); the tree holds none.
+
+## `asks-reason-names-only-what-it-observed`
+
+**qq ask's reason text and result never state a cause the code did not observe, and no single
+malformed config entry stops qq ask from starting.** A degraded or stepped-down answer is
+read to choose a fix, so a reason that leaves out a rung, quotes a timeout nobody hit, or
+drops the failure once a lower rung answers sends the reader to the wrong fix. And `Ask` is
+built at import by `qq-ask`, `qq-search-mcp` and `qq-remote-mcp`, so an exception out of
+`Ask.__init__` takes all three down over one pasted line.
+
+*Instances that earned it:* the 7ec3e05 reviews: "every rung failed" named only the
+rungs that certified and failed, leaving out one that never certified (7ec3e05-2); it ended
+"(completion timeout is 120s)" when every failure was an HTTPError (7ec3e05-3); a lower rung's
+answer discarded the upper rung's failure (7ec3e05-7); a URL written twice was probed and asked
+twice (7ec3e05-8). And `_url_int_entries` let any `[0-9]+` through to an unguarded
+`int()`, which CPython refuses over 4300 digits, so one such `QQ_ASK_SLOTS` or `QQ_ASK_BUDGETS`
+entry raised `ValueError` out of `Ask.__init__`.
+
+- Site derivation, ladder clause: `Ask._probed_rungs`, the one walk of the ladder (which
+  `certified_endpoints`, and so `pick_endpoint`, filters), giving every rung `ask()` passes
+  without an answer one failure record (`stage` `probe` or `completion`). Every return out of
+  the loop that ran it carries the records (`rung_failures`): the answered return, and the
+  all-failed one, whose reason is built from the same records. A completion's cause comes from
+  `_completion_cause` and the timeout suffix from `_is_timeout`, both read off the exception
+  itself. `render()` prints the records beside an answer (`stepped past …`).
+  `qq-remote-mcp`'s `_sanitize_for_remote` drops them, as it drops `endpoint`.
+- Site derivation, config clause: every `config.get_list("<KEY>")` in `Ask.__init__`, walked
+  from its AST (four keys at this commit: `QQ_ASK_ENDPOINTS`, `QQ_ASK_BUDGETS`, `QQ_ASK_MODELS`,
+  `QQ_ASK_SLOTS`).
+- Pin: `tests/py/test_ask_failure_reasons.py` (one class per 7ec3e05 probe). The config clause
+  is pinned in `tests/py/test_ask.py::TestWholeNumberValueSpellings`: the 5000-digit test
+  (with a 30-digit control that is still read) and
+  `test_no_single_malformed_list_entry_stops_ask_from_starting`, which quantifies over the
+  derivation, with a floor of 4 keys. Also pinned:
+  `TestRemoteFaceSanitization.test_a_stepped_down_answer_carries_no_failed_rung_address`.
+  Red at 166bdb0 with the tests applied: 14 failed. **Mutations, each run separately and
+  confirmed on disk:**
+  - not recording a rung that did not certify: 4 failed.
+  - an unconditional timeout suffix: 2 failed.
+  - HTTPError named by class only: 3 failed.
+  - the answered return without `rung_failures`: 4 failed.
+  - `render` without the `stepped past` line: 2 failed.
+  - no de-duplication: 2 failed.
+  - an unguarded `int()`: the 5000-digit test, plus 2 subtests of the quantified test.
+  - the remote face: with the pop removed and `render`'s endpoint gate widened, 1 failed. The
+    pop alone stays green, because `render` prints the records only beside an endpoint, which
+    the remote face already sets to None. The guard is double, and the test holds the outer
+    edge.
+- **Residual, not covered:** the config clause is pinned for the list entries `Ask` parses
+  itself. It is not pinned for typed scalar keys, which `Config` coerces, and two of them break
+  the sentence today:
+  - `QQ_ASK_MIN_SIM=abc` raises a raw `ValueError` out of `Ask.__init__`.
+  - A typed-integer key read on the same startup path (`QQ_CACHE_GC_DAYS` and
+    `QQ_EMBED_NUM_GPU` in `SearchIndex.__init__`) refuses a malformed spelling with
+    `ConfigError`, by design (`a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only`).
+    Over 4300 digits it escapes as a raw `ValueError` (`Config._coerce`, `return int(raw)`).
+
+  Whether a scalar is refused or defaulted is a separate ruling's to make, not this row's.
+  Reopening condition: that ruling. Also not covered: `_slot_for` matches endpoints by exact
+  string, as does the de-duplication above, so `http://h:1` and `http://h:1/` are two rungs
+  (undecided).
+
+## `an-unreadable-head-is-reported-not-raised`
+
+**A HEAD that exists but is not readable by the calling user (a 0600 HEAD withheld from the
+worker uid) is reported like a missing one — a line saying it exists but is not readable by
+this user, distinct from `no HEAD for`, the missing case's exit status, no traceback — and is
+never a reason to widen a mode or to persist a view built from fewer HEADs than exist (INDEX.md
+is not cached from a partial read).**
+
+- Site derivation: by call shape, not name — every file READ (`.read_head(`, `.read_text(`,
+  `.read_bytes(`, `shutil.copy*`, `open()` for read) in `quintessence/*.py` outside `store.py`,
+  found by AST walk, sits in a `try` catching `HeadUnreadable`/`OSError`/`PermissionError`/
+  `Exception`, or is in the test's `NOT_A_HEAD` table with its reason; plus every verb in `qq`'s
+  `NATIVE_VERBS` is run against a sealed HEAD. Write verbs refuse up front (`_refuse_unreadable`)
+  with the status their missing-HEAD refusal has (update 2, the rest 1); `Store.read_head` and
+  `write._read_head_file` raise `HeadUnreadable`; `qq`'s `_main_guarded` is the backstop (exit 1).
+- Pin: `tests/py/test_unreadable_head.py` (`EveryReadOfAHeadIsGuarded`,
+  `EveryNativeVerbOnASealedHead`, `RefusalStatus`, `UnreadableHead.*`).
+
+**Amendment, 22 Nov 2026 (the check clause; the maintainer's ruling after review 20261118T152447Z-35e987a4):
+`qq check` prints the 'not readable' line for every HEAD it skipped; an absent INDEX.md is
+reported whatever this user can read (only the staleness comparison, which needs every row, is
+skipped); and `qq check --write` keeps every finding already recorded about a withheld HEAD
+instead of replacing it.** Checks: `tests/py/test_unreadable_head.py` `CheckOnASealedHead`
+(three rows, red at a00c9397) and `FindingsNextOnASealedHead`; the verb sweep compares a store
+snapshot around each sealed run and requires each refusing verb's own refusal wording.
+
+## `a-write-error-is-rendered-never-raised`
+
+**A `WriteError` reaching `qq` from any verb — including `qq check --write`, whose index
+auto-fix and findings commit write to git — is printed as its message on stderr with its own
+exit status, never as a traceback.**
+
+- Site derivation: `_main_guarded` is the backstop for every verb; per-verb handlers remain.
+- Pin: `tests/py/test_check_write_identity.py` (red at f8c9336: traceback). Not covered here: the
+  Stop hook (`finalize-check.sh`) takes the LAST stderr line of a failed check, which for the
+  no-identity message is its hint, not its cause; that hook line is out of this tree's reach
+  (the `[T1 check-failed]` producer is not on this branch).
+
+## `a-store-file-is-closed-to-other-accounts-and-a-withheld-one-to-the-group`
+
+**No file under the store is readable by the other class, and a withheld topic's file — and
+every file under the store's `.git`, which holds every topic's history — has no group or other
+bits, whatever umask or prior mode it was written under; `qq modes` lists every store file that
+drifts from this and exits 1.**
+
+Met 25 Nov 2026 on the author's host: the store sat at umask 0002 behind a directory with
+`other::r-x`, so a second local account listed it and `cat` a HEAD, and two withheld topics
+were 0664 — a rewrite kept a file's existing mode, so they stayed 0664, and a `cat` never
+consults the redact list. The same account could also `git cat-file` any withheld
+topic out of `.git/objects` (0444), which no working-file mode reaches; hence `.git` is closed
+as a whole. "Withheld" is `QQ_REDACT_FILE` read with the read side's own matcher
+(`remotepolicy.slug_matches`) over the store-relative path, so `journal/<topic>/…` is its
+topic's; an unreadable list closes every topic. The directories' modes, and the group or ACL
+that grants reading accounts their access, are the deploy step's, not this rule's.
+
+- Mechanisms: (1) `storemode.write_bytes`/`write_text`/`copy_file` — every HEAD, INDEX.md and
+  journal write in `write.py` and `cli.py` — set the mode on the open descriptor before the
+  first byte (0600 if closed, else the current or create mode less the other bits; create mode
+  0660); (2) every `git` child qq runs in the store has `umask=STORE_GIT_UMASK` (0077), and
+  `qq init` sets `core.sharedRepository=0600` (unless already set) so any other git writer in the
+  store does the same; (3) `.qq.lock` is created 0600; init's hooks are 0700.
+- Site derivation: dynamically, every file a `qq init`-made store holds after every write verb
+  (new/update/essence/rewrite/finalize/compact/reindex/delete) runs under umask 0002, checked by
+  an oracle written from this sentence, not from `storemode`; and by AST, every
+  `subprocess.run(["git", …])` in `write.py`/`admin.py` passes the umask. Doctor's
+  `[*git_cfg_cmd, "user.name"]` reads write nothing and are outside it.
+- Pin: `tests/py/test_store_modes.py`. Its 15 rows are all red at f8c93364 under umask 0002:
+  0664 HEADs and snapshots, 0664 `.git` files, `unknown command 'modes'`, and no `storemode`
+  module for `CreateModeHoldsWhereChmodIsRefused`. Each mechanism above, reverted on its own,
+  turns at least one row red.
+
+## `a-shell-read-of-the-config-file-is-the-same-with-sigpipe-ignored`
+
+**A bash read of the config file gives the same output, status and stderr whether SIGPIPE is at
+its default or ignored by the parent.**
+
+A systemd unit, and a python or node parent that does not reset it, hand their children SIGPIPE
+ignored. A reader that stops before the parse feeding it has finished then makes the parse's
+`printf` say "write error: Broken pipe" on stderr once for every line left, where with the default
+disposition the parse died unseen.
+
+*Instance that earned it:* `_qq_file_value` (added with the layer clause of
+a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only) returned at its first match.
+Under the landing gate, whose suite wrapper is a python process, setup's `✗ idle-autosave:` line
+began with that stderr line and not with the refusal, and `tests/test-setup-wire.sh` went red there
+twice (26 Nov 2026) while passing in every hand run.
+
+- Site derivation: every function of `qq-config.sh` that reads `_qq_config_pairs` through a
+  process substitution, found by reading the file (`_qq_file_value`, `_qq_load_config`); no other
+  tracked shell file outside `tests/` names the parse. `_qq_file_value` reads to the end and keeps
+  the first match.
+- Pin: `tests/py/test_config_refusal_surfaces.py::TestAShellConfigReadIsTheSameWithSigpipeIgnored`,
+  red at ea0000e in three of its five tests (the direct read, the refusal naming the file, the hook
+  setup asks). Its control shows the harness reports an early stop under the ignored arm. The
+  fixture's file is larger than a pipe holds, so the parse is still writing at the match. Mutation:
+  `_qq_file_value` returning at its first match goes red.
+- Not covered here: early stops that predate this entry and read other producers, where nothing
+  captures the stderr line into a message: `qq-redact.sh` (`_qq_redact_entries` read to a first
+  match, and piped to `grep -q`), `prederive-recall.sh` and `setup.sh` (`printf … | grep -q`).
+
+## `qq-search-ranks-as-the-reference-reads-the-store-unparsed-and-writes-it-only-on-change`
+
+**`qq search` ranks exactly as the pure-Python reference does on a fixed query set. It reads the
+vector store without parsing it as text, and writes the store only when an entry was added,
+changed or reaped.**
+
+"The reference" is the base commit's `SearchIndex.cosine` and `sorted(..., key=-score)` over the
+original float64 vectors: dot over the shorter vector (`zip`), divided by both full norms, 0.0
+where either is zero, equal scores in index order. "Writes" covers every file in the cache
+directory, so the orphan-ages sidecar beside the store counts, and so does the store itself.
+
+*Instance that earned it:* `qq search` took 14 to 49 s a call on the author's host on
+2026-11-26. An agent benchmark task that searched the store spent 414 to 464 s of its 600 s
+limit inside 22 to 27 searches, and timed out three times in four. In the profile (25.2 s), 11.8 s was `json.load` of the 750 MB
+cache, loaded twice, and 11.4 s was pure-Python `cosine` over 35,022 vectors. The first reading put
+5.8 s on a rewrite in `_final_save_locked`, but in that profile those 5.8 s were the span's
+second `json.load`. Against an unchanged corpus the base rewrote only the orphan-ages sidecar.
+It rewrote the whole cache after a concurrent builder's save, or after checkpoints that had
+already saved every new vector.
+
+- Site derivation: every reader and writer of the cache file is a caller of
+  `SearchIndex._load_cache` / `_save_cache` or of `quintessence.vecstore.read` / `save`, or a
+  reader of the index rows `build_index` returns. Re-derive with `grep -nE
+  "_load_cache\(|_save_cache\(|vecstore\.(read|save)\(|\.cache_path|json_cache_path"` over the
+  shipped python files (the package, `tools/`, the extensionless entry points). At this
+  revision that finds `quintessence/search.py`, `tools/topology_scan.py` (load/save as a
+  mapping) and `tools/reclaim_legacy_temps.py`, which names only pre-atomicio names and so not
+  the store. The index rows are read by `quintessence/xref.py` (`pair_sims`). `qq-search`,
+  `qq-search-mcp`, `qq-remote-mcp`, `qq-ask` and `quintessence/searchcompose.py` reach the cache
+  only through `SearchIndex`.
+- Check: `tests/py/test_search_vector_store.py`. `TestNoWriteWithoutChange` spies on `os.replace`,
+  where every atomic write ends, across an unchanged-corpus search, a fully checkpointed build, a
+  span after a concurrent save, and a positive control that does add an entry.
+  `TestLoadParsesNoVectorAsText` spies on `json.load` / `json.loads` with a planted vector value,
+  and has a positive control. `TestRankingMatchesTheReference` uses 27 entries and 10 queries,
+  with a source filter, a zero vector, a three-way tie and query vectors 5 longer and 5 shorter.
+  It checks ids and order, and scores to 1e-6 against the reference and to 1e-12 against the
+  stored float32 values, both with numpy and with numpy disabled. `TestOneTimeMigrationFromJson`
+  covers the identity JSON cache becoming the store with zero embeds, mode 0600 and orphan ages
+  carried, the JSON left, and the JSON protected from the GC until the store exists.
+- Red at 4291518 (the base), with the test file copied there: the three no-write rows, the
+  no-parse row and both migration rows fail on their own assertions. The ranking rows cannot
+  run, because `_vector_scores` did not exist.
+- Mutations: thirteen, one per named mechanism, each turning its own rows red.
+  `deliverables/mutations.py` of run 20261126T085254Z re-runs them, and its output is beside
+  it. Restoring the base's save condition reds the checkpoint and concurrent-save rows.
+  Rewriting the sidecar on every reap reds the unchanged-corpus row. Loading the payload with
+  `json` reds the no-parse row. Norms, the zero-norm guard, tie order, `zip` truncation, the
+  float64 accumulation and the stdlib row slice each red a ranking row.
+- Live, on the author's host, as a second account (its view of the corpus: 34,418 entries,
+  32,378 vectors), against a reflinked copy of the owner's cache: warm `qq-search -g "modprobe
+  initramfs"` took 14.3 to 14.9 s at the base and 0.65 to 0.82 s at this revision, with the
+  same hits in the same order. Max |score − reference| over every entry, for five queries, was
+  1.7e-15 (a differential script run against the live cache). The store is 135 MB, where the JSON was 738 MB.
+
+## `a-url-keyed-ask-entry-names-an-endpoint-ask-will-call`
+
+**Every `url=<whole number>` entry of `QQ_ASK_SLOTS` and `QQ_ASK_BUDGETS` whose url is not exactly
+one of the endpoints in `QQ_ASK_ENDPOINTS` is named by `qq doctor`, with the configured endpoint
+it most likely meant when it differs only by a trailing slash, scheme/host case, or
+`localhost` vs `127.0.0.1`.**
+
+`Ask._slot_for` and `_budget_for` look the map up by exact string, so a mis-spelt entry leaves its
+endpoint unpinned (the outcome the key exists to prevent) or on the default budget, with no
+message. Request matching and routing are unchanged; doctor only reports. The report
+itself is total and true: a malformed value (unbalanced IPv6 bracket) in an entry or in
+`QQ_ASK_ENDPOINTS` is reported, never raised on; and "stays unpinned" is claimed only for an
+endpoint the key does not also name exactly (Ask uses that exact entry; the slash entry is ignored).
+
+- Site derivation: the two keys are the `KEYS` entries whose reader is `_url_int_entries`
+  (`QQ_ASK_SLOTS`, `QQ_ASK_BUDGETS`); both are walked by `ask.unmatched_url_entries`, which doctor calls.
+- Pin: `tests/py/test_admin.py::TestDoctorNamesUnmatchedAskEntries`, red at the base (doctor silent
+  on `http://127.0.0.1:8090/=1` against endpoint `http://127.0.0.1:8090`). Mutation: dropping the
+  doctor call, or making the helper skip either key, goes red.

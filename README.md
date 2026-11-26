@@ -44,8 +44,9 @@ On top of that:
 
 Constraints: everything is plain Markdown in a git repo you own, greppable and diffable,
 readable by anything that reads text. The core engine is stdlib-only Python plus bash;
-there is nothing to pip-install (the optional MCP servers, `qq-search-mcp`/`qq-remote-mcp`,
-run via `uv` and pull in the `mcp` package, plus `uvicorn` for the remote one). Everything
+there is nothing to pip-install (numpy, where it is installed, makes `qq search` fast and is
+not required; the optional MCP servers, `qq-search-mcp`/`qq-remote-mcp`, run via `uv` and pull in
+the `mcp` package, plus `uvicorn` for the remote one). Everything
 degrades rather than stopping: no embedder means keyword search, not silence. Nothing
 phones home; the store lives wherever you point it. (The name is the old word for the
 fifth essence, the substance that persists when everything else changes.)
@@ -63,6 +64,7 @@ All of them, in one place:
 |---|---|---|
 | **the store** (required) | `bash` (bash) · `git` (git) · `jq` (jq) · `python3` (python3; stdlib only, nothing to pip-install) · `flock` (util-linux – the reason for "Linux-first") | doesn't run |
 | semantic recall – `qq search` + the recall hooks | [Ollama](https://ollama.com) with an embedding model pulled (default `qwen3-embedding:0.6b`); vectors only, nothing generative | keyword search, and it says so |
+| fast semantic recall (optional) | `numpy` (python3-numpy), for the `python3` that runs qq | `qq search` ranks the same, several times slower |
 | cited answers – `qq ask` | additionally, a local chat-capable completion endpoint (`QQ_ASK_ENDPOINTS`, see CONFIG.md) | raw retrieval hits, with a hint |
 | binding (optional) + test suite | `ss` (iproute2) | port-referent fingerprinting degrades quietly (never blocks a write); one test suite fails noisily |
 
@@ -96,6 +98,15 @@ A fresh model has no prior familiarity with qq, so a small always-injected contr
 teaches each session how to drive the store: how to resume and recall, which verb to write
 with, what belongs in a thread versus a fact. For Claude Code that is either the bundled
 plugin or five hooks wired by `setup.sh --wire-claude` – see [INSTALL.md](INSTALL.md).
+The plugin installs from this repository's marketplace in one step (Claude Code 2.1.275 or
+later):
+
+```
+/plugin install quintessence --marketplace lakofsth/quintessence
+```
+
+The plugin wires the hooks; the `qq` CLIs still need to be on your PATH, which `setup.sh` does
+(INSTALL.md's *Post-install* step).
 [ONBOARDING.md](ONBOARDING.md) is how to drive it day to day.
 
 ## Everyday use

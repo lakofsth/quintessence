@@ -25,6 +25,9 @@
 # (SALIENCE is the one exception — see above.) Plumbing only persists; the MODEL decides WHEN to
 # surface these (the digest renders them at SessionStart). See HEAD continuity-consistency.
 
+# Every caller sources qq-config.sh first; a direct sourcer gets it here, for _qq_int_key below.
+declare -F _qq_int_key >/dev/null 2>&1 || . "$(dirname "${BASH_SOURCE[0]}")/qq-config.sh"
+
 QQ_STATE_DIR="${QQ_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/quintessence}"
 FINDINGS_FILE="${FINDINGS_FILE:-$QQ_STATE_DIR/pending-findings.md}"
 
@@ -45,22 +48,26 @@ FINDINGS_FILE="${FINDINGS_FILE:-$QQ_STATE_DIR/pending-findings.md}"
 # inode). Mirrors qq-lib.sh's own `qq_lock_acquire` bash/python interop pattern on `.qq.lock`
 # (one flock-with-timeout mechanism, ported here as fd 8 rather than qq-lib.sh's fd 9
 # so sourcing both files in one process never collides).
-QQ_LOCK_WAIT="${QQ_LOCK_WAIT:-30}"
+# QQ_LOCK_WAIT is read inside findings_with_state_lock, through qq-config.sh's _qq_int_key: the
+# same grammar python's Config applies, so a value python refuses is refused here too, named.
 STATE_LOCK="$QQ_STATE_DIR/.state.lock"
 
 # findings_with_state_lock — run "$@" with fd 8 flocked on STATE_LOCK, bounded by QQ_LOCK_WAIT
 # seconds; the lock is released the instant the subshell running "$@" exits (crash-safe: a killed
 # holder's fd closes and the kernel drops the flock — no stale-lock bookkeeping, exactly like
 # python's acquire_flock). On timeout: a LOUD stderr message + non-zero return, never a silent or
-# unbounded hang — a stuck lock must not wedge a nightly audit run forever (findings_set_section's
-# caller already tolerates a non-zero return: `set -o pipefail` without `-e`, so the audit script
-# continues rather than aborting; see consistency-audit.sh, or a private audit extension).
+# unbounded hang — a stuck lock must not wedge a nightly audit run forever. findings_set_section
+# returns that status; the audit runners read it, keep their baseline and exit with it, so a
+# findings write that did not land is never reported as done (consistency-audit.sh,
+# fidelity-audit.sh).
 findings_with_state_lock() {
+  local wait
+  wait="$(_qq_int_key QQ_LOCK_WAIT 30)" || return 3   # the refusal line is already on stderr
   mkdir -p "$(dirname "$STATE_LOCK")" 2>/dev/null || true
   (
     exec 8>"$STATE_LOCK" || { echo "qq: cannot open state lock $STATE_LOCK" >&2; exit 1; }
-    flock -w "$QQ_LOCK_WAIT" 8 || {
-      echo "qq: timed out after ${QQ_LOCK_WAIT}s waiting for the state lock ($STATE_LOCK) — skipping this findings write" >&2
+    flock -w "$wait" 8 || {
+      echo "qq: timed out after ${wait}s waiting for the state lock ($STATE_LOCK) — skipping this findings write" >&2
       exit 1
     }
     "$@"
@@ -87,9 +94,9 @@ findings_init() {
 # equivalent span — so a bash and a python writer can never interleave on this file (A1
 # remainder). Capturing stdin into a temp file happens FIRST, outside the lock: it doesn't touch
 # the shared file, and a slow/blocked upstream pipe must not hold the lock open. On a lock
-# timeout, findings_with_state_lock already printed the loud stderr skip message; the section is
-# simply left as it was (the caller's `set -o pipefail` without `-e` means the audit script
-# continues rather than hanging or aborting — see consistency-audit.sh, or a private audit extension).
+# timeout (or a QQ_LOCK_WAIT the reader refuses, status 3), findings_with_state_lock already printed
+# the stderr line; the section is left as it was and the status is returned to the caller, which
+# must not report the write as done (see consistency-audit.sh).
 findings_set_section() {
   local tag="$1" body rc
   body="$(mktemp)"

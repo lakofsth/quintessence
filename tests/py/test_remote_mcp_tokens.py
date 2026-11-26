@@ -22,6 +22,8 @@ import sys
 import tempfile
 import types
 import unittest
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 ENGINE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ENGINE)
@@ -116,7 +118,7 @@ class TestLoadTokensCleanRefusal(unittest.TestCase):
             missing = os.path.join(home, "no-such-token-file")
             with self.assertRaises(SystemExit) as cm:
                 load_tokens(missing)
-            self.assertIn("refusing to start", str(cm.exception))
+            self.assertIn("refusing to start", unrooted(str(cm.exception)))
             self.assertIn(missing, str(cm.exception))
 
     def test_permission_denied_file_refuses_clean_not_a_raw_exception(self):
@@ -129,7 +131,7 @@ class TestLoadTokensCleanRefusal(unittest.TestCase):
                                      # unlink, not the file's own bits), so no cleanup needed
             with self.assertRaises(SystemExit) as cm:
                 load_tokens(path)
-            self.assertIn("refusing to start", str(cm.exception))
+            self.assertIn("refusing to start", unrooted(str(cm.exception)))
 
     def test_well_formed_file_still_loads(self):
         """Regression guard on the refactor itself: batching the file's lines into a list under

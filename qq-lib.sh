@@ -25,20 +25,13 @@
 : "${QUINTESSENCE_DIR:=$HOME/quintessence}"
 QDIR="$QUINTESSENCE_DIR"
 QLOCK="$QDIR/.qq.lock"
-QQ_LOCK_WAIT="${QQ_LOCK_WAIT:-30}"   # seconds to block for the lock before giving up
+# QQ_LOCK_WAIT (seconds to block for the lock before giving up) is read in qq_lock_acquire, through
+# qq-config.sh's _qq_int_key, so bash takes exactly the spellings python's Config takes.
 
-# Compaction thresholds — single source of truth, shared by qq-write's SOFT nudge (on every
-# write) and qq check's HARD flag (the consistency sweep). The BYTES gates size the UPDATE-LINE
-# REGION only (what `qq compact` can actually fold) — NOT the whole file, because a large curated
-# body is not bloat and compaction can't shrink it (the engine measures the update-line region
-# via quintessence.heads update_line_region_bytes; see QQ_BODY_HARD_BYTES).
-# Two tiers on purpose: nudge early (advisory), flag later (it's actually a problem now).
-QQ_COMPACT_SOFT_BYTES="${QQ_COMPACT_SOFT_BYTES:-32768}"; QQ_COMPACT_SOFT_LINES="${QQ_COMPACT_SOFT_LINES:-12}"
-QQ_COMPACT_HARD_BYTES="${QQ_COMPACT_HARD_BYTES:-49152}"; QQ_COMPACT_HARD_LINES="${QQ_COMPACT_HARD_LINES:-15}"
-# Body ceiling — a large body (the ## sections below `> essence:`) blows a cold read just as a
-# bloated update-log does, but `qq compact` won't touch it; flag it separately, with a different
-# remedy (condense the sections / `qq brief`). Used by qq check only.
-QQ_BODY_HARD_BYTES="${QQ_BODY_HARD_BYTES:-49152}"
+# The compaction and body thresholds (QQ_COMPACT_{SOFT,HARD}_{BYTES,LINES}, QQ_BODY_HARD_BYTES)
+# were defaulted here until 2026-11-23, raw, for a bash write path that no longer exists: no shell
+# file reads them, and python's KEYS registry (quintessence/config.py) holds their defaults and
+# grammar. A raw default here was a second reader of the same keys (config-grammar series, item d0b955d-7).
 
 # (ul_region_bytes lived here until 2026-08-09: an awk re-implementation of "which lines are
 # the update-line region". The engine's own measurement is quintessence.heads
@@ -62,8 +55,10 @@ mkdir -p "$QQ_STATE_DIR" 2>/dev/null || true
 # life of the process, so the lock is held until exit (then auto-released by the kernel).
 # Sets the in-lock marker the git hooks require.
 qq_lock_acquire() {
+  local wait
+  wait="$(_qq_int_key QQ_LOCK_WAIT 30)" || return 3   # the refusal line is already on stderr
   exec 9>"$QLOCK" || { echo "qq: cannot open lock $QLOCK" >&2; return 1; }
-  flock -w "$QQ_LOCK_WAIT" 9 || { echo "qq: timed out after ${QQ_LOCK_WAIT}s waiting for the qq lock (another session is writing)" >&2; return 1; }
+  flock -w "$wait" 9 || { echo "qq: timed out after ${wait}s waiting for the qq lock (another session is writing)" >&2; return 1; }
   export QQ_WRITE_TXN="$$"
 }
 

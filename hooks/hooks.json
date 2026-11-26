@@ -12,7 +12,7 @@
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/finalize-check.sh\"" } ] },
-      { "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/idle-autosave.sh\"", "timeout": 3600, "async": true, "asyncRewake": true, "rewakeMessage": "Idle-checkpoint (auto):" } ] }
+      { "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/idle-autosave.sh\" --timeout 3600", "timeout": 3600, "async": true, "asyncRewake": true, "rewakeMessage": "Idle-checkpoint (auto):" } ] }
     ],
     "PreCompact": [
       { "hooks": [ { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/precompact-nudge.sh\"" } ] }

@@ -30,18 +30,19 @@ sys.path.insert(0, ENGINE)
 
 from quintessence import cli  # noqa: E402  (path must be set up first)
 from quintessence.checks import Checks, persist_findings  # noqa: E402
-from quintessence.config import Config  # noqa: E402
+from quintessence.config import Config, ConfigError  # noqa: E402
 from quintessence.findings import Finding, FindingsFile  # noqa: E402
 from quintessence.reconcile import Reconcile  # noqa: E402
 from quintessence.search import SearchIndex  # noqa: E402
 from quintessence.slugs import SlugResolver  # noqa: E402
-from quintessence.store import Store, CompositeStore, StorePathError  # noqa: E402
+from quintessence.store import Store, CompositeStore, StorePathError, HeadUnreadable, unreadable_line  # noqa: E402
 from quintessence.storepath import resolve_store_path  # noqa: E402
 from quintessence.xref import Xref  # noqa: E402
 from quintessence import write as writemod  # noqa: E402
 from quintessence import admin as adminmod  # noqa: E402
 from quintessence import authgate  # noqa: E402
 from quintessence import pipeexit  # noqa: E402
+from quintessence import storemode  # noqa: E402
 
 
 def _load_redact_entries(path: str) -> list:
@@ -107,7 +108,7 @@ def _show_redact_gate(config, cmd: str, topics: list, unredacted: bool) -> list:
 NATIVE_VERBS = {
     "menu", "index", "digest", "findings", "list", "show", "load", "brief", "path", "fact",
     "help", "-h", "--help",
-    "check", "reconcile", "waveoff", "memdir",
+    "check", "reconcile", "waveoff", "memdir", "modes",
     "update", "essence", "new", "rewrite", "finalize", "save", "checkpoint",
     "reindex", "compact", "delete", "rm",
     "doctor", "init", "config",
@@ -162,11 +163,19 @@ def _cmd_check(config: Config, store: Store, resolver_store, args: list[str]) ->
     # (project shadows user in the composite's deduped slug set, so no false ambiguity either).
     # Degenerate: resolver_store IS store, so this is byte-identical to pre-P5.
     resolver = SlugResolver(resolver_store)
-    findings = Checks(config, store, resolver).tier1_findings()
+    checker = Checks(config, store, resolver)
+    findings = checker.tier1_findings()
+    # The HEADs this user cannot read were skipped by every check; say so, so a clean result is
+    # not read as covering them (review 20261118T152447Z-35e987a4).
+    withheld = checker.unreadable_heads()
+    for slug in withheld:
+        sys.stdout.write(unreadable_line(slug))
     if write:
         replaced: list[Finding] = []
         for f in findings:
-            if f.cls == "T1 index" and f.fields.get("kind") == "stale":
+            if f.cls == "T1 index" and f.fields.get("kind") == "stale" and withheld:
+                replaced.append(f)   # a reindex would write an INDEX missing the withheld rows
+            elif f.cls == "T1 index" and f.fields.get("kind") == "stale":
                 fixed = writemod.index_autofix_finding(store)
                 if fixed is not None:
                     replaced.append(fixed)
@@ -184,6 +193,8 @@ def _cmd_check(config: Config, store: Store, resolver_store, args: list[str]) ->
     if not skip_xref:
         try:
             xref_lines = [f.render() for f in Xref(config, SearchIndex(config)).finding_records()]
+        except ConfigError:
+            raise   # a refused config value is not "xref unavailable": it ends the verb, named
         except Exception:
             # Matches qq-legacy: `xout="$(staleness-xref.py)" && xok=1` — ANY nonzero exit
             # (embedder down, index incomplete, etc.) is indistinguishable from "produced
@@ -192,7 +203,7 @@ def _cmd_check(config: Config, store: Store, resolver_store, args: list[str]) ->
             xref_lines = None
 
     if write:
-        persist_findings(store, tier1_lines, xref_lines)
+        persist_findings(store, tier1_lines, xref_lines, withheld=set(withheld))
         path = os.path.join(config.get_path("QQ_STATE_DIR"), "pending-findings.md")
         xcount = len(xref_lines) if xref_lines is not None else None
         sys.stdout.write(cli.render_check_write_summary(len(tier1_lines), xcount, path))
@@ -560,6 +571,7 @@ _VERB_USAGE = {
     "fact": "usage: qq fact <name>",
     "memdir": "usage: qq memdir [--global]",
     "check": "usage: qq check [--write] [--fast]",
+    "modes": "usage: qq modes",
     "reconcile": "usage: qq reconcile [--explain]",
     "waveoff": "usage: qq waveoff <memory> <head> [--head <head>]",
     "update": "usage: qq update <topic> [text...]     (stdin if no text; `--ref kind:id` after topic)",
@@ -782,6 +794,18 @@ def main() -> int:
     if cmd == "check":
         return _cmd_check(config, store, read_store, args)
 
+    if cmd == "modes":
+        # The mode rule's own check (INVARIANTS.md
+        # a-store-file-is-closed-to-other-accounts-and-a-withheld-one-to-the-group): the write
+        # store's files that drift from it, one per line, exit 1 on any.
+        if args:
+            sys.stderr.write(verb_help("modes"))
+            return 2
+        rc, out, err = storemode.render_drift(store.qdir, storemode.withheld_entries(config))
+        sys.stdout.write(out)
+        sys.stderr.write(err)
+        return rc
+
     if cmd == "reconcile":
         return _cmd_reconcile(config, args)
 
@@ -850,6 +874,16 @@ def _main_guarded() -> int:
         # WriteError handling. Clean exit 2, never a traceback.
         print(str(e), file=sys.stderr)
         return 2
+    except HeadUnreadable as e:
+        # Backstop for a verb that needs a HEAD this user may not read (a 0600 HEAD withheld
+        # from the worker uid): a line, exit 1 like the missing-HEAD refusals, never a traceback.
+        print(f"qq: HEAD exists but is not readable by this user: {e.filename}", file=sys.stderr)
+        return 1
+    except writemod.WriteError as e:
+        # Backstop for a write the verb itself did not catch (`qq check --write` commits the
+        # findings/index/config snapshot): the message, its exit status, never a traceback.
+        print(str(e), file=sys.stderr)
+        return e.exit_code
 
 
 if __name__ == "__main__":

@@ -95,6 +95,9 @@ class Xref:
         mem: dict = {}
         qq: dict = {}
         for lb, path, _title, _txt, v in idx:
+            # An index row may be a numpy float32 row of the vector store (quintessence.vecstore);
+            # as a list of Python floats the sums below stay float64, as they were over JSON.
+            v = v.tolist() if hasattr(v, "tolist") else v
             n = math.sqrt(sum(x * x for x in v))
             if not n:
                 continue

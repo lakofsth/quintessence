@@ -15,7 +15,7 @@ raw commits are hook-blocked, and a raw edit is not a write, so it gets silently
 unattributed, into the next `qq` commit.
 
 **New here?** Read `ONBOARDING.md` then `RUBRIC.md` (the HEAD schema) before writing your
-first one.
+first one. Both sit at the root of the qq install: `dirname "$(readlink -f "$(command -v qq)")"`.
 
 ## Resume a thread
 - `qq menu` / `qq list` – browse topics; `qq show <topic>` – load a HEAD to re-enter it;
@@ -34,7 +34,9 @@ first one.
   session marker into the text: under an agent harness `qq` stamps it after the timestamp.
 - If you are woken with an `Idle-checkpoint (auto):` message, the idle-autosave hook saw a quiet
   session with unsaved activity: capture what is new (`qq update` / `qq finalize`), or do nothing
-  if nothing is, and end the turn without resuming other work.
+  if nothing is, and end the turn without resuming other work. If instead it says the autosave is
+  OFF because its settings cannot be honoured, tell the user that in a line, with the fix it
+  names, and end the turn.
 - Start a thread: `qq new <topic> "<essence>"`. Reset the essence, which is the line the menu
   shows, with `qq essence <topic> "<text>"` the moment an update outdates it.
 - Rewrite a whole HEAD (rare; refuses if another session changed the HEAD): `qq rewrite <topic> < full_content`.

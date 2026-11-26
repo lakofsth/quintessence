@@ -50,5 +50,41 @@ class TestConfigDocsNotDrifted(unittest.TestCase):
                              f"({home!r}) instead of substituting the portable '~'")
 
 
+class TestWriteIsAtomic(unittest.TestCase):
+    """--write must never leave a truncated CONFIG.md: a file-size limit mid-write fails the
+    run and the original stays byte-intact, with no temp litter."""
+
+    def test_write_under_fsize_limit_leaves_original_intact(self):
+        import subprocess
+        import tempfile
+        original = "ORIGINAL CONFIG CONTENT\n" * 10
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "CONFIG.md")
+            with open(target, "w") as f:
+                f.write(original)
+            code = ("import resource, signal, sys, runpy;"
+                    "signal.signal(signal.SIGXFSZ, signal.SIG_IGN);"
+                    "resource.setrlimit(resource.RLIMIT_FSIZE, (1024, 1024));"
+                    "sys.argv = ['gen_config_docs.py', '--write', sys.argv[1]];"
+                    "runpy.run_path(%r, run_name='__main__')"
+                    % os.path.join(_ENGINE, "tools", "gen_config_docs.py"))
+            r = subprocess.run([sys.executable, "-c", code, target],
+                               capture_output=True, text=True, cwd=d)
+            self.assertNotEqual(r.returncode, 0, "render exceeds 1 KiB; write must fail")
+            with open(target) as f:
+                self.assertEqual(f.read(), original, "failed --write truncated the target")
+            self.assertEqual(os.listdir(d), ["CONFIG.md"], "temp file left behind")
+
+    def test_write_success_replaces_content(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            target = os.path.join(d, "CONFIG.md")
+            with open(target, "w") as f:
+                f.write("old")
+            self.assertEqual(gen_config_docs.main(["--write", target]), 0)
+            with open(target) as f:
+                self.assertEqual(f.read(), gen_config_docs.render())
+
+
 if __name__ == "__main__":
     unittest.main()

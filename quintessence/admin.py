@@ -25,7 +25,10 @@ import sys
 from typing import Optional
 
 from .atomicio import atomic_write_text
-from .config import Config, _is_temp_path
+from . import storemode
+from .storemode import GIT_SHARED, STORE_GIT_UMASK
+from .config import (CONFIG_REFUSED_EXIT, KEYS, KEYS_BY_NAME, Config, ConfigError, _is_temp_path,
+                     refusal_line)
 
 HOME = os.path.expanduser("~")
 
@@ -80,7 +83,8 @@ class AdminError(Exception):
 def doctor(config: Config, engine_dir: str) -> tuple[int, str]:
     """Port of qq-legacy `doctor()` — preflight: deps + store + corpus + (optional) embedder +
     ask-completion endpoint. Returns (exit_code, text): 1 iff a REQUIRED dep is missing,
-    matching bash's `return 1`; every store/corpus/recall issue stays a ⚠/○ line, exit 0.
+    matching bash's `return 1`, or a configured value a reader refuses (an ✗ naming the key,
+    under Config:); every other store/corpus/recall issue stays a ⚠/○ line, exit 0.
 
     The required-deps list still names bash/flock/jq: the python core doesn't need them, but
     the hook glue shipped beside it does (qq-lib.sh consumers: memory-commit.sh, the audit
@@ -97,6 +101,20 @@ def doctor(config: Config, engine_dir: str) -> tuple[int, str]:
         else:
             out.append(f"  ✗ {c} MISSING")
             req_ok = False
+    # Every registered key, resolved the way its reader resolves it, before anything below reads
+    # one: a stored QQ_LOCK_WAIT=+7 made every write fail while this said "required deps OK".
+    # The set is the KEYS registry itself, so a key added later is checked without a list here.
+    # A refusal is an ✗ and exit 1: the install is broken for every verb that reads that key.
+    out.append("Config:")
+    refusals = config_refusals(config)
+    for msg in refusals:
+        out.append(f"  ✗ {msg}")
+    if refusals:
+        req_ok = False
+        out.append(f"      fix the value (qq config set <KEY> <VALUE>, or edit {config.config_path} "
+                   f"or the environment)")
+    else:
+        out.append(f"  ✓ every configured value reads ({config.config_path})")
     out.append("Store & corpus:")
     qdir = config.get_path("QUINTESSENCE_DIR")
     if os.path.isdir(qdir):
@@ -155,12 +173,15 @@ def doctor(config: Config, engine_dir: str) -> tuple[int, str]:
     else:
         out.append(f"  ⚠ corpus root missing: {kb}  (optional; only semantic recall uses it)")
     out.append("In-system contract:")
-    contract_version = config.get_int("QQ_CONTRACT_VERSION")
+    try:
+        contract_version = config.get_int("QQ_CONTRACT_VERSION")
+    except ConfigError:
+        contract_version = None   # already an ✗ under Config:
     cf = os.path.join(engine_dir, "CONTRACT.md")
     if os.path.isfile(cf):
         try:
-            m = re.search(r"qq-contract v(\d+)",
-                          open(cf, encoding="utf-8", errors="replace").read())
+            with open(cf, encoding="utf-8", errors="replace") as fh:
+                m = re.search(r"qq-contract v(\d+)", fh.read())
         except OSError:
             m = None
         cv = m.group(1) if m else None
@@ -181,10 +202,16 @@ def doctor(config: Config, engine_dir: str) -> tuple[int, str]:
         from .search import SearchIndex
         ok, detail = SearchIndex(config).probe_embedder()
         probe = ("ok::" if ok else "warn::") + detail
+    except ConfigError as e:
+        # Building the index read a value it refuses: that is the config problem, not python.
+        probe = f"cfg::{e}"
     except Exception:
         probe = "warn::could not import quintessence.search (python3?)"
     if probe.startswith("ok::"):
         out.append(f"  ✓ embedder {probe[4:]}")
+    elif probe.startswith("cfg::"):
+        out.append(f"  ✗ embedder not probed: config value refused: {probe[5:]}  "
+                   f"(qq search, ask and recall fail until it is fixed)")
     else:
         out.append(f"  ⚠ embedder {probe[6:]}  (core works without it; recall degrades to keyword)")
     # qq ask's cited answers additionally need a COMPLETION endpoint (QQ_ASK_ENDPOINTS) — a
@@ -200,6 +227,8 @@ def doctor(config: Config, engine_dir: str) -> tuple[int, str]:
             ep = Ask(config, SearchIndex(config)).pick_endpoint()
             askp = (f"ok::{ep}" if ep
                     else f"warn::none of {len(eps)} configured endpoint(s) healthy")
+    except ConfigError as e:
+        askp = f"cfg::{e}"
     except Exception:
         askp = "warn::could not import quintessence.ask (python3?)"
     if askp.startswith("none::"):
@@ -207,24 +236,73 @@ def doctor(config: Config, engine_dir: str) -> tuple[int, str]:
                    "(set it for cited answers)")
     elif askp.startswith("ok::"):
         out.append(f"  ✓ ask completion {askp[4:]}")
+    elif askp.startswith("cfg::"):
+        out.append(f"  ✗ ask completion not checked: config value refused: {askp[5:]}")
     else:
         out.append(f"  ⚠ ask completion {askp[6:]}  (qq ask degrades to raw retrieval)")
+    try:
+        from .ask import unmatched_url_entries
+        for key, entry, meant, covered in unmatched_url_entries(config):
+            if covered and not meant:
+                out.append(f"  ⚠ {key} entry {entry!r} names no endpoint ask will call "
+                           f"(urls match exactly) – ignored; {' and '.join(repr(c) for c in covered)}"
+                           f" is pinned by its own exact entry")
+                continue
+            hint = (f"; did you mean {' or '.join(repr(m) for m in meant)}?" if meant
+                    else "; it is not one of QQ_ASK_ENDPOINTS")
+            what = "unpinned" if key == "QQ_ASK_SLOTS" else "on the default budget"
+            out.append(f"  ⚠ {key} entry {entry!r} names no endpoint ask will call "
+                       f"(urls match exactly) – its endpoint stays {what}{hint}")
+    except ConfigError:
+        pass   # already an ✗ under Config:
     if req_ok:
         out.append("Result: required deps OK.")
         rc = 0
     else:
-        out.append("Result: MISSING required deps (see ✗).")
+        out.append("Result: MISSING required deps or a refused config value (see ✗).")
         rc = 1
     return rc, "\n".join(out) + "\n"
+
+
+def config_refusals(config: Config) -> list[str]:
+    """Each refusal a reader would raise for this install's configuration: every registered key
+    through `get` (env > file > default, what nearly every reader uses) and through `get_noenv`
+    (file > default, the authoring gate's reader), one message per distinct refusal."""
+    out: list[str] = []
+    for kd in KEYS:
+        for read in (config.get, config.get_noenv):
+            try:
+                read(kd.name)
+            except ConfigError as e:
+                if str(e) not in out:
+                    out.append(str(e))
+    return out
 
 
 # ---- qq config ---------------------------------------------------------------------------------
 def _config_file_lines(path: str) -> list[str]:
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            return fh.read().splitlines()
+        with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+            raw = fh.read()
     except OSError:
         return []
+    # A line is what the readers call one: LF-terminated (Config._parse_dotenv splits on "\n",
+    # bash reads to LF). str.splitlines() also splits on \x1c-\x1e, \x0b, \x0c, \x85, \u2028/9,
+    # so a value holding one became two lines on the next set. INVARIANTS.md:
+    # a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only (line-separator clause).
+    lines = raw.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _line_key(ln: str) -> Optional[str]:
+    """The key a config line sets as Config._parse_dotenv and qq-config.sh read it: the line
+    trimmed, not blank or a comment, holding '=', the text before the first '=' trimmed."""
+    t = ln.strip()
+    if not t or t.startswith("#") or "=" not in t:
+        return None
+    return t.split("=", 1)[0].strip()
 
 
 def config_get(config: Config, key: str) -> Optional[str]:
@@ -232,8 +310,8 @@ def config_get(config: Config, key: str) -> Optional[str]:
     deliberately not Config.get, which folds in env + defaults; `get` answers "what does the
     durable file say", the question you ask when debugging why a fresh shell differs."""
     for ln in _config_file_lines(config.config_path):
-        if ln.startswith(f"{key}="):
-            return ln.split("=", 1)[1]
+        if _line_key(ln) == key:
+            return ln.strip().split("=", 1)[1]
     return None
 
 
@@ -308,7 +386,7 @@ def config_set(config: Config, key: str, value: str, *,
     if result.message:
         warnings.append(f"qq config set: {result.message}")
     lines = _config_file_lines(f)
-    kept = [ln for ln in lines if not ln.startswith(f"{key}=")]
+    kept = [ln for ln in lines if _line_key(ln) != key]
     kept.append(f"{key}={value}")
     atomic_write_text(f, "\n".join(kept) + "\n")
     return f"config: set {key} in {f}", warnings
@@ -335,6 +413,14 @@ def config_cmd(config: Config, args: list[str]) -> tuple[int, str, str]:
         # `grep ^KEY= | head | cut` pipeline reports grep's miss — callers (qq_init's own
         # QQ_MEMDIR comparison) rely on the empty-output convention, scripts on the rc.
         if v is not None:
+            # The file's value is printed either way (it answers "what does the file say"), but a
+            # value the reader refuses is named on stderr with exit 3, as every other verb that
+            # reads it would end: `get` was the one place a stored QQ_LOCK_WAIT=+7 looked fine.
+            if key in KEYS_BY_NAME:
+                try:
+                    config.get_noenv(key)
+                except ConfigError as e:
+                    return CONFIG_REFUSED_EXIT, v + "\n", refusal_line("qq", e) + "\n"
             return 0, v + "\n", ""
         # ...but empty STDOUT here means only "the file does not set it", and that reads as
         # "not configured" to a human, which is wrong (and dangerously so for a key whose
@@ -386,9 +472,19 @@ def _install_store_scaffold(d: str) -> None:
     except OSError:
         raise AdminError(f"qq init: cannot create {d}", 1)
     if not os.path.isdir(os.path.join(d, ".git")):
-        r = subprocess.run(["git", "-C", d, "init", "-q"], capture_output=True)
+        r = subprocess.run(["git", "-C", d, "init", "-q"], capture_output=True,
+                           umask=STORE_GIT_UMASK)
         if r.returncode != 0:
             raise AdminError(f"qq init: git init failed in {d}", 1)
+    # Every git writer in this store, not only qq's own children, then creates owner-only files:
+    # git's objects hold every topic's history, withheld ones included (INVARIANTS.md
+    # a-store-file-is-closed-to-other-accounts-and-a-withheld-one-to-the-group). An operator's
+    # own setting is kept.
+    have = subprocess.run(["git", "-C", d, "config", "--local", "--get", "core.sharedRepository"],
+                          capture_output=True, text=True, umask=STORE_GIT_UMASK)
+    if not have.stdout.strip():
+        subprocess.run(["git", "-C", d, "config", "--local", "core.sharedRepository", GIT_SHARED],
+                       capture_output=True, umask=STORE_GIT_UMASK)
     hd = os.path.join(d, ".git", "hooks")
     os.makedirs(hd, exist_ok=True)
     for name, body in (("pre-commit", _PRE_COMMIT_HOOK), ("pre-push", _PRE_PUSH_HOOK)):
@@ -407,11 +503,9 @@ def _install_store_scaffold(d: str) -> None:
                 raise AdminError(
                     f"qq init: {hp} already holds a hook that is not quintessence's – move it "
                     f"aside (or chain it) before initialising this store", 1)
-        with open(hp, "w", encoding="utf-8") as fh:
-            fh.write(body)
-        os.chmod(hp, 0o755)
-    with open(os.path.join(d, ".gitignore"), "w", encoding="utf-8") as fh:
-        fh.write(_GITIGNORE)
+        storemode.write_bytes(d, hp, body.encode("utf-8"), [])
+        os.chmod(hp, 0o700)   # git runs hooks as the store's owner; nobody else needs them
+    storemode.write_bytes(d, os.path.join(d, ".gitignore"), _GITIGNORE.encode("utf-8"), [])
 
 
 def init(config: Config, args: list[str]) -> tuple[str, str]:

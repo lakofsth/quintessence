@@ -136,6 +136,18 @@ class TestConfigParity(unittest.TestCase):
         self.assert_parity("PYTHONPATH=/evil\nBASH_ENV=/evil\nQQ_KB_ROOT=/a/b\n",
                             ["PYTHONPATH", "BASH_ENV", "QQ_KB_ROOT"])
 
+    def test_every_character_str_strip_trims_is_trimmed_on_both_sides(self):
+        # Python's str.strip() trims more than bash's [[:space:]]: \x1c-\x1f, U+0085, U+00A0
+        # and the Unicode spaces. With only [[:space:]] in bash, `5\x1c` was 5 to python (and to
+        # `qq config set` and doctor) and refused by every bash reader (reviews of 19bdb34).
+        # The set is derived from str.strip() itself, and a character it keeps is kept by both.
+        trimmed = [chr(c) for c in range(0x110000) if chr(c).strip() == "" and chr(c) != "\n"]
+        kept = ["\u200b", "\ufeff", "\x7f","\xa1", "\u2010"]
+        for ch in trimmed + kept:
+            with self.subTest(ch=hex(ord(ch))):
+                self.assert_parity(f"QQ_KB_ROOT={ch}{ch}/a/b{ch}\nQQ_EMBED_MODEL=m{ch}\n",
+                                    ["QQ_KB_ROOT", "QQ_EMBED_MODEL"])
+
 
 if __name__ == "__main__":
     unittest.main()

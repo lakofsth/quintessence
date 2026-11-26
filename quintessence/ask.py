@@ -42,6 +42,7 @@ import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Optional
 
@@ -64,8 +65,11 @@ _DEFAULT_BUDGET = 36_000
 # as 1 (sign) and `٣` as 3 (Unicode decimal digit), and each of those is a hand-typo that
 # would pin a value the operator never wrote. Not `str.isdigit()` either — it accepts
 # characters int() rejects (`"²".isdigit()` is True while `int("²")` raises). `[0-9]+` closes
-# both directions: what passes it always converts, and negatives — including llama-server's
-# -1 "any slot" sentinel — are rejected by the grammar itself.
+# both directions of SPELLING, and negatives — including llama-server's -1 "any slot"
+# sentinel — are rejected by the grammar itself. It does not make the conversion total:
+# CPython's int() refuses a digit string longer than its int/str conversion limit (4300 by
+# default, `sys.set_int_max_str_digits`) with ValueError, so `_url_int_entries` still catches
+# that and skips the entry like any other it cannot use.
 _WHOLE_NUMBER_RE = re.compile(r"[0-9]+")
 
 
@@ -86,8 +90,84 @@ def _url_int_entries(entries) -> dict:
         value = value.strip()
         if not url.strip() or not sep or not _WHOLE_NUMBER_RE.fullmatch(value):
             continue
-        parsed[url.strip()] = int(value)
+        try:
+            number = int(value)
+        except ValueError:
+            # Over the int/str conversion limit: a whole number nobody can act on. One pasted
+            # line must not raise out of Ask.__init__ — that stops qq ask and both MCP servers,
+            # which build an Ask at import.
+            continue
+        parsed[url.strip()] = number
     return parsed
+
+
+def _endpoint_spelling(url: str) -> tuple:
+    """The spelling-insensitive form two writings of one endpoint share: scheme and host
+    lower-cased, `localhost` read as 127.0.0.1, no trailing slash. Used ONLY to name what an
+    unmatched entry most likely meant (`unmatched_url_entries`); never to match or route."""
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        # Unbalanced IPv6 bracket and the like: no spelling-insensitive form, so it resembles
+        # only an identical writing. The diagnostic must report such a value, not raise on it.
+        return ("unparsable", url.strip())
+    host = (parts.hostname or "").lower()
+    if host == "localhost":
+        host = "127.0.0.1"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return (parts.scheme.lower(), host, port, parts.path.rstrip("/"), parts.query)
+
+
+def unmatched_url_entries(config: Config) -> list:
+    """Every `url=<whole number>` entry of QQ_ASK_SLOTS and QQ_ASK_BUDGETS whose url is not
+    EXACTLY one of the endpoints Ask will call (QQ_ASK_ENDPOINTS), as
+    (key, entry, [configured endpoints it differs from only by a trailing slash, case of
+    scheme/host, or localhost vs 127.0.0.1 and that the key does not already name exactly],
+    [those it resembles that the key DOES name exactly — Ask uses that exact entry, so this
+    one is ignored and leaves nothing unpinned]). Ask looks both maps up by exact string, so such
+    an entry silently leaves its endpoint unpinned / on the default budget. Reads
+    only; how requests are matched is unchanged."""
+    endpoints = list(dict.fromkeys(config.get_list("QQ_ASK_ENDPOINTS")))
+    out = []
+    for key in ("QQ_ASK_SLOTS", "QQ_ASK_BUDGETS"):
+        exact = _url_int_entries(config.get_list(key))
+        for entry in config.get_list(key):
+            parsed = _url_int_entries([entry])
+            if not parsed:
+                continue
+            url = next(iter(parsed))
+            if url in endpoints:
+                continue
+            want = _endpoint_spelling(url)
+            like = [e for e in endpoints if _endpoint_spelling(e) == want]
+            out.append((key, entry, [e for e in like if e not in exact],
+                        [e for e in like if e in exact]))
+    return out
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """Whether a completion failure WAS a timeout, from the exception itself: a read timeout
+    arrives as TimeoutError (socket.timeout is an alias of it), a connect timeout as a URLError
+    whose `reason` is one. An HTTPError is a URLError too and is never a timeout — the server
+    answered."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+
+
+def _completion_cause(exc: BaseException) -> str:
+    """What a failed completion is named as: the exception class, the status for an
+    HTTPError, and TimeoutError for either shape of timeout — only what the exception shows."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTPError {exc.code}"
+    if _is_timeout(exc):
+        return "TimeoutError"
+    return type(exc).__name__
 
 
 ENDPOINT_TIMEOUT = 2
@@ -118,7 +198,9 @@ class Ask:
     def __init__(self, config: Config, search_index: SearchIndex):
         self.config = config
         self.search_index = search_index
-        self.endpoints = config.get_list("QQ_ASK_ENDPOINTS")
+        # De-duplicated, first occurrence kept: a URL written twice is one rung, and asking
+        # it twice costs a second full completion attempt and names it twice in the reason.
+        self.endpoints = list(dict.fromkeys(config.get_list("QQ_ASK_ENDPOINTS")))
         self.unredacted = config.get_bool("QQ_ASK_UNREDACTED")
         # (search_index is None in unit tests that exercise filter_redacted in isolation)
         if self.unredacted and search_index is not None:
@@ -245,12 +327,19 @@ class Ask:
             return False
         return model in served
 
+    def _probed_rungs(self):
+        """Every configured rung with its probe's verdict, `(endpoint, certified)`, in ladder
+        order, probed lazily. The one walk of the ladder: `certified_endpoints` filters it, and
+        `ask()` reads it whole so a rung that did not certify is still named in its reason."""
+        for e in self.endpoints:
+            yield e, self.probe_endpoint(e)
+
     def certified_endpoints(self):
         """Every configured rung that certifies, in ladder order, probed lazily — a rung is
         probed only when the ladder actually reaches it, so an answer from the top rung still
         costs one probe."""
-        for e in self.endpoints:
-            if self.probe_endpoint(e):
+        for e, certified in self._probed_rungs():
+            if certified:
                 yield e
 
     def pick_endpoint(self) -> Optional[str]:
@@ -491,7 +580,8 @@ class Ask:
     def ask(self, question: str, k: int = 12, source: Optional[str] = None) -> dict:
         """Retrieve -> redact -> A7 floor -> probe -> complete (or degrade). Returns
         {answer, sources: [{n, path, title, score[, updated][, warnings][, store]}],
-        endpoint, degraded, retrieval_degraded[, refused]}."""
+        endpoint, degraded, retrieval_degraded[, refused][, rung_failures: [{endpoint, stage,
+        cause}] — every rung the ladder passed without an answer, in order]}."""
         hits = self.search_index.search(question, k=k, source=source, min_sim=0)
         hits = self.filter_redacted(hits)
         # recall-01: SearchIndex tags EVERY hit `degraded: True` when it fell back to keyword
@@ -514,8 +604,17 @@ class Ask:
         # The evidence pack is rebuilt per rung, not once before the loop: its size is a
         # property of the ENDPOINT (`_budget_for`), and a pack sized for the GPU tier is exactly
         # what the CPU tier below it cannot chew inside COMPLETION_TIMEOUT.
+        #
+        # Every rung the ladder passes is recorded with what was OBSERVED of it — it did not
+        # certify, or it certified and its completion raised — and the record is carried on
+        # every return below, the answered one included: a ladder answering from its second
+        # rung because the first keeps timing out must say so, not only name the second.
         failures = []
-        for endpoint in self.certified_endpoints():
+        for endpoint, certified in self._probed_rungs():
+            if not certified:
+                failures.append({"endpoint": endpoint, "stage": "probe",
+                                 "cause": "did not certify"})
+                continue
             evidence, sources = self.build_evidence(hits, self._budget_for(endpoint))
             try:
                 answer = self._complete(endpoint, question, evidence)
@@ -527,25 +626,47 @@ class Ask:
                 # its -c, or shrink the budget). Both were hit within an hour of each other on
                 # 2026-07-13; the old single message ("no completion endpoint healthy")
                 # described neither.
-                failures.append(f"{endpoint} certified but the completion failed: "
-                                f"{type(e).__name__}")
+                failures.append({"endpoint": endpoint, "stage": "completion",
+                                 "cause": _completion_cause(e), "timeout": _is_timeout(e)})
                 continue
             # WHICH RUNG ANSWERED is part of the answer. `render` prints it and `--json` /
             # ask_continuity carry it, so a ladder that quietly fell past its top rung for a
             # month is visible in any single answer rather than only in a doctor run.
-            return {"answer": answer, "sources": sources, "endpoint": endpoint,
-                    "degraded": False, "retrieval_degraded": retrieval_degraded}
-        if failures:
-            return self._degraded(
-                hits, "every rung failed — " + "; ".join(failures)
-                      + f" (completion timeout is {COMPLETION_TIMEOUT}s)",
-                retrieval_degraded=retrieval_degraded)
+            result = {"answer": answer, "sources": sources, "endpoint": endpoint,
+                      "degraded": False, "retrieval_degraded": retrieval_degraded}
+            if failures:
+                result["rung_failures"] = _public_failures(failures)
+            return result
+        if any(f["stage"] == "completion" for f in failures):
+            # Every rung is named — those that did not certify too, so "every" is true — and
+            # the completion timeout is quoted only when a failure WAS a timeout: quoted beside
+            # an HTTPError it sends the reader to shrink a budget when the server's context
+            # window is what refused.
+            reason = "every rung failed — " + "; ".join(_failure_phrase(f) for f in failures)
+            if any(f.get("timeout") for f in failures):
+                reason += f" (completion timeout is {COMPLETION_TIMEOUT}s)"
+            result = self._degraded(hits, reason, retrieval_degraded=retrieval_degraded)
+            result["rung_failures"] = _public_failures(failures)
+            return result
         if not self.endpoints:
             return self._degraded(hits, "QQ_ASK_ENDPOINTS is empty — no completion endpoint "
                                         "is configured", retrieval_degraded=retrieval_degraded)
         return self._degraded(
             hits, f"none of the {len(self.endpoints)} configured endpoint(s) certified",
             retrieval_degraded=retrieval_degraded)
+
+
+def _failure_phrase(failure: dict) -> str:
+    """One rung's failure as the reason and the rendered text word it."""
+    if failure["stage"] == "probe":
+        return f"{failure['endpoint']} did not certify"
+    return f"{failure['endpoint']} certified but the completion failed: {failure['cause']}"
+
+
+def _public_failures(failures: list) -> list:
+    """The failure records as the result carries them: endpoint, stage, cause."""
+    return [{"endpoint": f["endpoint"], "stage": f["stage"], "cause": f["cause"]}
+            for f in failures]
 
 
 RETRIEVAL_DEGRADED_WARNING = "⚠ embedder unreachable — showing KEYWORD fallback results (run `qq doctor`)."
@@ -574,6 +695,11 @@ def render(result: dict, banner: Optional[str] = None) -> str:
     # answer itself already says no rung answered.
     if result.get("endpoint"):
         lines.append(f"answered by {result['endpoint']}")
+        # The rungs above it that did not answer, and what was observed of each. Only beside
+        # an answer: a degraded answer's own text already names every rung.
+        if result.get("rung_failures"):
+            lines.append("stepped past " + "; ".join(
+                _failure_phrase(f) for f in result["rung_failures"]))
         lines.append("")
     if result["sources"]:
         lines.append("sources:")

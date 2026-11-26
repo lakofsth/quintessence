@@ -265,7 +265,8 @@ def main():
     for key, path in all_files.items():
         label, slug = key
         try:
-            txt = open(path, encoding="utf-8", errors="replace").read()
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
         except OSError:
             txt = ""
         body[key] = txt

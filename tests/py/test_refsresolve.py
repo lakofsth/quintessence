@@ -21,6 +21,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from quintessence import refsresolve as rr
 from quintessence.config import Config
 from quintessence.store import Store
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 TS = "2026-07-01T10:00:00Z"
 
@@ -277,7 +279,7 @@ class TestCommitResolve(ResolveHarness):
         self.assertEqual(rr.resolve_commit(self.store, self.repo), 1)
         with open(path) as fh:
             content = fh.read()
-        self.assertIn("!! not json — must survive the rewrite\n", content)
+        self.assertIn("!! not json — must survive the rewrite\n", unrooted(content))
 
     def test_not_a_repo_fails_soft(self):
         self.assertEqual(rr.resolve_commit(self.store, self.tmp), 0)

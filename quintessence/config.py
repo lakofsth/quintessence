@@ -23,6 +23,7 @@ Defaults in KEYS are GENERIC: no deployment-specific ports, no site-specific nam
 """
 from __future__ import annotations
 
+import math
 import os
 import re
 import tempfile
@@ -82,6 +83,13 @@ class KeyDef:
     default: DefaultValue  # a literal, or a callable(cfg) -> literal for cross-key-derived defaults
     scope: str
     description: str
+    # Numeric keys only: whether the grammar admits a leading '-'. True where the key's reader
+    # gives a negative value a meaning – QQ_EMBED_NUM_GPU (-1 is passed to Ollama),
+    # QQ_CACHE_GC_DAYS (`<= 0` disables the sweep), QQ_SEARCH_MIN_SIM (`> 0` is the only
+    # filtering branch) and the cosine/day-difference thresholds, which are compared against
+    # signed quantities. tests/py/test_config.py derives the "compared with 0" readers from the
+    # AST and fails if one of them is not declared signed here.
+    signed: bool = False
 
 
 def _home(cfg: "Config") -> str:
@@ -173,7 +181,8 @@ KEYS: list[KeyDef] = [
            "Ollama `options.num_gpu` for the embedding call. Unset by default: the embed "
            "request's `options` stays exactly {'num_ctx': 2048}. Set it to push the resident "
            "embedding model onto GPU layers; on this model CPU and GPU vectors agree to a "
-           "minimum cosine of 0.999392."),
+           "minimum cosine of 0.999392. Signed: Ollama reads a negative num_gpu (-1) as "
+           "its own automatic placement.", signed=True),
     KeyDef("QQ_REAP_FORCE", BOOL_TRUTHY_EXACT_ONE, False, "recall",
            "Set to 1 to override the cache reap-guard, which otherwise refuses to drop more "
            "than 50% of the cache in one save."),
@@ -183,7 +192,8 @@ KEYS: list[KeyDef] = [
            "it were a real match. Never applied to keyword-fallback (degraded) hits, whose "
            "score is a term-overlap fraction on a different scale. Set to 0 to disable "
            "filtering and return every scored hit. The ask path (QQ_ASK_MIN_SIM) applies its "
-           "own, independent evidence floor and retrieves with this floor disabled."),
+           "own, independent evidence floor and retrieves with this floor disabled. Signed: "
+           "a negative floor disables filtering the way 0 does.", signed=True),
     KeyDef("QQ_CACHE_GC_DAYS", "int", 60, "recall",
            "Housekeeping for the embedding cache directory: a per-identity cache file (or its "
            ".orphan-ages.json sidecar) whose mtime is older than this many days is removed at "
@@ -210,7 +220,7 @@ KEYS: list[KeyDef] = [
            "file it was writing until 2026-08-04; that rule is gone, so nothing in qq deletes "
            "that spelling any more (see ASSURANCE.md for the one delete condition that remains, "
            "and `tools/reclaim_legacy_temps.py` for clearing litter a pre-atomicio install "
-           "left)."),
+           "left). Signed: a negative value disables the sweep the way 0 does.", signed=True),
 
     # ---- ask (retrieval-as-QA) -----------------------------------------------------------
     KeyDef("QQ_ASK_ENDPOINTS", "csv", [], "ask",
@@ -218,8 +228,10 @@ KEYS: list[KeyDef] = [
            "the first that passes its probe is asked, and if that one fails to complete — a "
            "timeout, a context overflow, an empty answer — `ask` steps down to the next rather "
            "than giving up, so put the fastest first and a slower fallback after it. Raw "
-           "retrieval is what you get when every one of them fails, and the answer names which "
-           "failed how. The answer also names the endpoint that produced it. Empty by default, "
+           "retrieval is what you get when every one of them fails, and the answer names every "
+           "endpoint and how each failed (did not pass its probe, or the completion's error). "
+           "The answer also names the endpoint that produced it, and any above it that it "
+           "stepped past and why. An endpoint written twice is asked once. Empty by default, "
            "so with nothing configured `ask` falls back to plain retrieval plus a one-line hint "
            "rather than probing local ports that belong to something else. Set it to the "
            "endpoint serving your own model."),
@@ -234,7 +246,7 @@ KEYS: list[KeyDef] = [
            "grounded-or-refuse prompt. Never applied to keyword-fallback (`degraded`) hits, "
            "whose score is a term-overlap fraction on a different scale, not a cosine "
            "similarity. Raise it to refuse more readily, lower it to let thinner evidence "
-           "through."),
+           "through. Signed, since a cosine can be negative.", signed=True),
     KeyDef("QQ_ASK_MODELS", "csv", [], "ask",
            "Model NAME per endpoint, as `url=model` entries (e.g. "
            "'http://127.0.0.1:11434=qwen3:4b-instruct'). Needed only for an endpoint that "
@@ -362,9 +374,16 @@ KEYS: list[KeyDef] = [
            "Seconds a session's transcript must stay continuously quiet before the idle-checkpoint "
            "Stop hook wakes it to checkpoint. 3000, not 3300: Claude Code's idle compaction fires "
            "at 54m19s-55m24s of quiet and its transcript write resets the hook's clock, so a "
-           "longer delay loses the race. Keep the hook entry's timeout above this."),
+           "longer delay loses the race. The hook entry's timeout must hold DELAY + POLL: "
+           "`setup.sh --wire-claude` sets it to DELAY + POLL + 540 (3600 at the defaults), keeps a "
+           "larger one you set, and says so; re-run it after changing this key. The plugin's "
+           "hooks.json is fixed at 3600, so under the plugin DELAY + POLL may be at most 3540. A "
+           "value the hook cannot honour (not whole seconds, such as `3000s` or `50m`, or too large "
+           "for the timeout) is refused: the hook arms nothing and wakes the session once to say "
+           "why, and setup.sh prints the refusal."),
     KeyDef("QQ_IDLE_AUTOSAVE_POLL", "int", 60, "idle-autosave",
-           "Seconds between the idle-checkpoint hook's transcript checks."),
+           "Seconds between the idle-checkpoint hook's transcript checks. At least 1: 0 would "
+           "poll continuously, so it is refused the way a bad delay is."),
     KeyDef("QQ_IDLE_AUTOSAVE_STATE", "path",
            lambda cfg: os.path.join(cfg.get_path("QQ_STATE_DIR"), "idle-autosave"), "idle-autosave",
            "Directory for the idle-checkpoint hook's per-session state (armed-timer PID, "
@@ -515,10 +534,12 @@ KEYS: list[KeyDef] = [
            "it, matching the bash `${VAR:+1}` test rather than just '1'; `qq check --fast` and "
            "`--no-xref` do the same for one run."),
     KeyDef("QQ_XREF_SIM", "float", 0.55, "xref",
-           "Minimum cosine similarity for a memory-fact/topic pair to be a candidate."),
+           "Minimum cosine similarity for a memory-fact/topic pair to be a candidate. Signed, "
+           "since a cosine can be negative.", signed=True),
     KeyDef("QQ_XREF_DAYS", "float", 3, "xref",
            "How many days newer a topic's content must be than a memory fact's mtime before "
-           "the pair fires."),
+           "the pair fires. Signed: a negative value lets a pair fire when the topic is up to "
+           "that many days OLDER than the fact.", signed=True),
     KeyDef("QQ_XREF_MAX", "int", 5, "xref",
            "Most [T2 stale?] findings queued per run, newest content move first."),
     KeyDef("QQ_XREF_GENERIC_TYPES", "csv", ["feedback"], "xref",
@@ -579,16 +600,80 @@ KEYS: list[KeyDef] = [
 KEYS_BY_NAME: dict[str, KeyDef] = {k.name: k for k in KEYS}
 
 
-# Typed-integer grammar: ASCII digits only (see ask._WHOLE_NUMBER_RE). The one key whose meaning
-# admits a negative is QQ_EMBED_NUM_GPU (Ollama options.num_gpu, -1 = automatic); every other
-# int key is a size, count, wait or limit.
-_WHOLE_NUMBER_RE = re.compile(r"[0-9]+")
-_SIGNED_INT_RE = re.compile(r"-?[0-9]+")
-_SIGNED_INT_KEYS = frozenset({"QQ_EMBED_NUM_GPU"})
+# ---- typed-number grammar ----------------------------------------------------------------
+# One stated grammar per numeric type, the sign decided per key by KeyDef.signed:
+#   int    ASCII digits 0-9 (see ask._WHOLE_NUMBER_RE); a signed key also takes one leading '-'.
+#   float  an ASCII decimal: digits with an optional fraction (`0.35`, `.5`, `5.`) and an optional
+#          exponent (`3.5e-1`); a signed key also takes one leading '-'. The value must be finite.
+# Nothing else: no '+', no '_' separators, no surrounding whitespace, no non-ASCII digits, no
+# nan/inf, no hex. int()/float() read all of those, which is how `QQ_SEARCH_MIN_SIM=0_35` became
+# 35.0 and emptied recall. A refusal is a ConfigError naming the key, the layer that supplied the
+# value and what is wrong with it.
+_UNSIGNED_GRAMMAR = {
+    "int": r"[0-9]+",
+    "float": r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?",
+}
+_NUMBER_RE = {(t, signed): re.compile(("-?" if signed else "") + g)
+              for t, g in _UNSIGNED_GRAMMAR.items() for signed in (False, True)}
+_GRAMMAR_TEXT = {
+    "int": "ASCII digits 0-9",
+    "float": "an ASCII decimal such as 0.35",
+}
+
+
+def _grammar_text(type_: str, signed: bool) -> str:
+    return _GRAMMAR_TEXT[type_] + (", optionally with one leading '-'" if signed else "")
+
+
+def _number_refusal_reason(type_: str, raw: str, signed: bool) -> str:
+    """What is wrong with `raw` as a `type_` value, in the operator's terms."""
+    if raw == "":
+        return "empty value"
+    if raw != raw.strip():
+        return "surrounding whitespace not accepted"
+    if not raw.isascii():
+        return "non-ASCII characters not accepted (digits must be ASCII 0-9)"
+    if "_" in raw:
+        return "'_' digit separators not accepted"
+    if raw.startswith("+"):
+        return "a leading '+' not accepted"
+    body = raw[1:] if raw.startswith("-") else raw
+    if body.lower() in ("nan", "inf", "infinity"):
+        return "not a finite number"
+    if raw.startswith("-") and not signed and _NUMBER_RE[(type_, False)].fullmatch(body):
+        return "negative not allowed for this key"
+    if type_ == "int" and _NUMBER_RE[("float", False)].fullmatch(body):
+        return "not a whole number"
+    return "not a number in the accepted form"
 
 
 class ConfigError(Exception):
+    """A configured value a reader refuses. Every entry point ends through `pipeexit.run`, which
+    turns one escaping `main` into one stderr line (`refusal_line`) and CONFIG_REFUSED_EXIT, so
+    the operator reads the key, value, layer and reason and never a traceback. A broad catch that
+    would read a refusal as some other failure re-raises it first (tests/py/
+    test_config_refusal_surfaces.py walks every `except Exception` for that)."""
     pass
+
+
+# The exit status of an entry point a refused config value ended: distinct from 1 (a refusal of
+# the request) and 2 (usage), so a caller — finalize-check.sh, a script — can tell "fix your
+# config" from "the verb said no". qq-config.sh's _qq_int_key returns the same status.
+CONFIG_REFUSED_EXIT = 3
+
+
+def refusal_line(prog: str, err: "ConfigError") -> str:
+    """The one line an entry point prints for a refused config value."""
+    return f"{prog}: config value refused: {err}"
+
+
+def _dotenv_value(v: str) -> str:
+    """A config-file value as every reader reads it: trimmed, one layer of matching quotes
+    stripped. `qq config set` checks this form, because it is what the reader will see."""
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return v
 
 
 @dataclass
@@ -699,9 +784,7 @@ class Config:
                 continue
             k, v = line.split("=", 1)
             k = k.strip()
-            v = v.strip()
-            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-                v = v[1:-1]
+            v = _dotenv_value(v)
             if not k.isidentifier():
                 continue
             # The same allowlist qq-config.sh exports (parity, pinned by test_config_parity):
@@ -743,7 +826,52 @@ class Config:
             return self._file_values[name]
         return builtin_default
 
-    def _coerce(self, type_: str, raw: str, name: str = "") -> Any:
+    def _refusal_source(self, name: str) -> str:
+        """`raw_source`, except that an environment value qq-config.sh exported FROM the config
+        file is named as the file. Every bash entry point sources qq-config.sh, which exports the
+        file's keys and lists them in _QQ_FROM_FILE; a python child (a hook running `qq`) then
+        sees them as environment, and its refusal pointed the operator at the environment for a
+        value only the file holds (review 20261123T094301Z-10ca4ff3). The file is named only
+        while the environment value is still the file's own bytes: a caller's `KEY=5 qq ...`
+        over it is the environment's. For the refusal's words only — `raw_source` (storepath's
+        pin test) is unchanged. qq-config.sh's _qq_int_key makes the same call.
+        INVARIANTS.md: a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only."""
+        source = self.raw_source(name)
+        if (source == "env" and name in self._env.get("_QQ_FROM_FILE", "").split()
+                and self._file_values.get(name) == self._env[name]):
+            return "file"
+        return source
+
+    def _layer_text(self, source: str) -> str:
+        """`raw_source`'s answer in the words a refusal uses."""
+        return {"override": "a constructor override", "env": "the environment",
+                "file": f"the config file {self._config_path}",
+                "default": "the registry default"}.get(source, source)
+
+    def _coerce_number(self, type_: str, raw: str, name: str, layer: str) -> Any:
+        signed = bool(KEYS_BY_NAME[name].signed) if name in KEYS_BY_NAME else False
+
+        def refuse(reason: str) -> ConfigError:
+            shown = repr(raw) if len(raw) <= 40 else f"{raw[:20]!r}... ({len(raw)} characters)"
+            return ConfigError(f"{name or 'config value'}: {shown} from {layer}: {reason} "
+                               f"(want {_grammar_text(type_, signed)})")
+
+        if not _NUMBER_RE[(type_, signed)].fullmatch(raw):
+            raise refuse(_number_refusal_reason(type_, raw, signed))
+        if type_ == "int":
+            try:
+                return int(raw)
+            except ValueError:
+                # Python's int-string limit (sys.get_int_max_str_digits): the digits match the
+                # grammar but are too many to convert, and int() says so without the key.
+                raise refuse(f"{len(raw.lstrip('-'))} digits is over Python's limit for an "
+                             f"integer string") from None
+        value = float(raw)
+        if not math.isfinite(value):
+            raise refuse("not a finite number (it overflows a float)")
+        return value
+
+    def _coerce(self, type_: str, raw: str, name: str = "", layer: str = "configuration") -> Any:
         """Instance method, not a static one, because `path` must expand `~` against THIS
         Config's home (_expanduser -> _home), not the process home. It was static until the
         2026-07-29 verification round (F3): a Config built with env={'HOME': '/synthetic'}
@@ -754,16 +882,9 @@ class Config:
             return raw
         if type_ == "path":
             return _expanduser(self, raw)
-        if type_ == "int":
-            # Accept exactly the grammar, not int()'s: int() also reads `1_000`, `+7`, ` 5` and
-            # non-ASCII decimal digits (the same grammar `url=<whole number>` uses).
-            pattern = _SIGNED_INT_RE if name in _SIGNED_INT_KEYS else _WHOLE_NUMBER_RE
-            if not pattern.fullmatch(raw):
-                raise ConfigError(f"{name or 'config value'}: {raw!r} is not a number "
-                                  f"(want ASCII decimal digits{', optional leading -' if pattern is _SIGNED_INT_RE else ''})")
-            return int(raw)
-        if type_ == "float":
-            return float(raw)
+        if type_ in _UNSIGNED_GRAMMAR:
+            # Exactly the stated grammar (see _UNSIGNED_GRAMMAR), not int()'s or float()'s.
+            return self._coerce_number(type_, raw, name, layer)
         if type_ == "csv":
             return [x.strip() for x in raw.split(",") if x.strip()]
         if type_ == "csvpath":
@@ -795,7 +916,7 @@ class Config:
                 # string – QQ_REMOTE_ALLOWED_ORIGINS returned "https://claude.ai" instead of
                 # ["https://claude.ai"], and a caller iterating it got one character per item.
                 # `path` keeps its ~-expansion (that is what _coerce does for path).
-                value = self._coerce(kd.type, default, name)
+                value = self._coerce(kd.type, default, name, self._layer_text("default"))
             elif kd.type == "csvpath" and isinstance(default, list):
                 # A csvpath default written as a list literal is already the target SHAPE but
                 # not the target VALUE: a `~` in one of its entries would reach a caller
@@ -810,7 +931,7 @@ class Config:
                 # or an int key's None ("unset" is meaningful there). Left untouched.
                 value = default
         else:
-            value = self._coerce(kd.type, raw, name)
+            value = self._coerce(kd.type, raw, name, self._layer_text(self._refusal_source(name)))
         self._cache[name] = value
         return value
 
@@ -829,8 +950,10 @@ class Config:
             raise KeyError(f"{name!r} is not a registered quintessence config key")
         if name in self._overrides and self._overrides[name] is not None:
             raw: Optional[str] = str(self._overrides[name])
+            layer = self._layer_text("override")
         elif name in self._file_values:
             raw = self._file_values[name]
+            layer = self._layer_text("file")
         else:
             raw = None
         if raw is None:
@@ -838,13 +961,13 @@ class Config:
             if kd.type in _BOOL_TYPES and default is None:
                 value: Any = _BOOL_UNSET_DEFAULT[kd.type]
             elif isinstance(default, str):
-                value = self._coerce(kd.type, default, name)
+                value = self._coerce(kd.type, default, name, self._layer_text("default"))
             elif kd.type == "csvpath" and isinstance(default, list):
                 value = [_expanduser(self, str(p)) for p in default]
             else:
                 value = default
         else:
-            value = self._coerce(kd.type, raw, name)
+            value = self._coerce(kd.type, raw, name, layer)
         self._cache[ck] = value
         return value
 
@@ -870,7 +993,8 @@ class Config:
     # ---- D3: `qq config set` validation guard -------------------------------------------------
     def validate_set(self, key: str, value: str, force: bool = False) -> ValidationResult:
         """Unknown key -> warn (ok=True, a message to surface, but the set proceeds – an install
-        may legitimately carry a skill-defined key not yet in KEYS). QUINTESSENCE_DIR/QQ_MEMDIR
+        may legitimately carry a skill-defined key not yet in KEYS). A numeric key whose value
+        the reader would refuse -> REFUSE, with the reader's own refusal text. QUINTESSENCE_DIR/QQ_MEMDIR
         pointed at a temp-directory-class path -> REFUSE (ok=False) unless force=True – this is
         the config-leak class from the 2026-07 incident (an agent's `qq config set` pointed the
         live store at a scratch dir for ~1h)."""
@@ -878,6 +1002,14 @@ class Config:
         if kd is None:
             return ValidationResult(True, f"unknown config key '{key}' (not in the KEYS "
                                            f"registry) – set anyway, but check for a typo")
+        if kd.type in _UNSIGNED_GRAMMAR:
+            # The reader's own grammar, applied to the value as the reader will read it back from
+            # the file (`KEY=<value>`, trimmed and unquoted), so set refuses exactly what every
+            # later read would refuse — QQ_LOCK_WAIT=+7 was stored and then broke every write.
+            try:
+                self._coerce(kd.type, _dotenv_value(value), key, "the command line")
+            except ConfigError as e:
+                return ValidationResult(False, f"{e}; nothing was written")
         if key in _GUARDED_PATH_KEYS and not force and _is_temp_path(value):
             return ValidationResult(False,
                 f"refusing to set {key}={value!r} – resolves under a temp-directory root "

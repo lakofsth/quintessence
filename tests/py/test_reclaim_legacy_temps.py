@@ -36,6 +36,8 @@ from quintessence import atomicio  # noqa: E402
 from quintessence.config import KEYS, Config  # noqa: E402
 from quintessence.search import (CHUNKER_VERSION, cache_identity,  # noqa: E402
                                  identity_cache_path)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 # The grace an operator is promised, WRITTEN OUT rather than imported from the module under test,
 # for the same reason tests/py/test_atomicio.py writes it out: a fixture that derives its ages
@@ -272,7 +274,7 @@ class TestFirstWriteOrphans(_Fixture):
         self.assertIn(orphan, out,
                       "an interrupted first write leaves no sibling; listing it is the whole "
                       f"point of the section:\n{out}")
-        self.assertIn("no sibling", out, "the listing must say WHY it is set apart")
+        self.assertIn("no sibling", unrooted(out), "the listing must say WHY it is set apart")
         self.assertNotIn("Nothing to do", self.without_fixture_paths(out),
                          "a directory holding an orphan is not a clean estate")
         self.assertTrue(os.path.exists(orphan), "the default run deletes nothing")
@@ -285,7 +287,7 @@ class TestFirstWriteOrphans(_Fixture):
         self.assertEqual(rc, 0)
         self.assertTrue(os.path.exists(orphan),
                         "--delete must not touch a sibling-less temp; --delete-orphans does")
-        self.assertIn("--delete-orphans", out, "the run must name the flag that would claim it")
+        self.assertIn("--delete-orphans", unrooted(out), "the run must name the flag that would claim it")
 
     def test_delete_orphans_removes_the_aged_orphan_and_not_the_young_one(self):
         aged = self._plant(self.xref_content + ".tmp", 2 * DOCUMENTED_GRACE_SECONDS)
@@ -404,7 +406,7 @@ class TestStemsThatAreNotTargetNames(_Fixture):
         self.assertIn(planted["..."], out,
                       f"`....tmp` has an ordinary stem `...` with nothing beside it — an orphan "
                       f"for the operator to read, not a refusal:\n{out}")
-        self.assertIn("no sibling", out, "and it is listed in the group that says why")
+        self.assertIn("no sibling", unrooted(out), "and it is listed in the group that says why")
 
     def test_a_navigation_stem_is_refused_in_a_derived_directory_too(self):
         """The same class where the target names come from `Config` rather than from `--dir`.
@@ -437,7 +439,7 @@ class TestStemsThatAreNotTargetNames(_Fixture):
                         f"a DIRECTORY named `mydata` corroborated `mydata.tmp` into the group a "
                         f"plain --delete empties; the signal is a file beside it:\n{out}")
         self.assertIn(mine, out, "it is still listed — uncorroborated, for the operator to read")
-        self.assertIn("no sibling", out, "and in the group that says why it is set apart")
+        self.assertIn("no sibling", unrooted(out), "and in the group that says why it is set apart")
 
 
 class TestListingAndDeleting(_Fixture):
@@ -452,8 +454,8 @@ class TestListingAndDeleting(_Fixture):
         self.assertIn(names["orphan"], out,
                       "the sibling-less one is LISTED — it may be an interrupted first write, "
                       "and the one thing it must never be is invisible")
-        self.assertIn("no sibling, review by hand", out)
-        self.assertIn("Nothing was deleted", out)
+        self.assertIn("no sibling, review by hand", unrooted(out))
+        self.assertIn("Nothing was deleted", unrooted(out))
         for path in names.values():
             self.assertTrue(os.path.lexists(path),
                             f"the default run must not touch {path} — listing is the default "
@@ -470,7 +472,7 @@ class TestListingAndDeleting(_Fixture):
             self.assertTrue(os.path.lexists(names[role]),
                             f"--delete removed {role} ({names[role]}); it removes ONLY a bare "
                             f"`<target>.tmp` past the one-hour grace")
-        self.assertIn("inside the grace were left", out,
+        self.assertIn("inside the grace were left", unrooted(out),
                       "a temp inside the grace is left AND said out loud — a silent skip reads "
                       "as 'there was nothing there'")
 
@@ -481,7 +483,7 @@ class TestListingAndDeleting(_Fixture):
         self._plant(os.path.join(self.cfg_dir, "config"), 0)
         rc, out = self.run_tool()
         self.assertEqual(rc, 0)
-        self.assertIn("Nothing to do", out)
+        self.assertIn("Nothing to do", unrooted(out))
         self.assertIn(self.cfg_dir, out, "the search must name the directories it covered")
 
 
@@ -612,9 +614,9 @@ class TestTheReachIsWhereTheIdiomWrote(_Fixture):
         walking five subtrees for any name at all."""
         rc, out = self.run_tool()
         self.assertEqual(rc, 0)
-        self.assertIn("not their subdirectories", out,
+        self.assertIn("not their subdirectories", unrooted(out),
                       f"the listing must say the search is not recursive:\n{out}")
-        self.assertIn("config", out, "each directory is listed with the target names searched "
+        self.assertIn("config", unrooted(out), "each directory is listed with the target names searched "
                                      "for in it, which is the whole of the scope")
 
 
@@ -719,7 +721,7 @@ class TestWhereItLooks(_Fixture):
                       f"a configured directory that does not exist was dropped without a word; "
                       f"the litter it may hold is not in this listing and the operator cannot "
                       f"know that:\n{out}")
-        self.assertIn("not searched", out, "and the line must say what happened to it")
+        self.assertIn("not searched", unrooted(out), "and the line must say what happened to it")
         # The control: a spot that IS searchable is not reported as missing.
         self.assertNotIn(f"{self.cfg_dir} — does not exist", out)
 
@@ -746,7 +748,7 @@ class TestWhereItLooks(_Fixture):
         rc, out = self.run_tool("--dir", os.path.join(self.home, "elsewhere"))
         self.assertEqual(rc, 0)
         self.assertIn(theirs, out, "a directory you name is searched for any `<name>.tmp`")
-        self.assertIn("--dir", out, "the listing must say which directories carry the widening")
+        self.assertIn("--dir", unrooted(out), "the listing must say which directories carry the widening")
         self.assertNotIn(deeper, out, "naming a directory is not asking for its subtree")
 
 

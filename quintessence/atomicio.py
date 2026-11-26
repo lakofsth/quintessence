@@ -5,9 +5,10 @@
 Every *replace-the-whole-file* write in the package goes through `atomic_write`: open a sibling
 temp file, let the caller stream into it, then `os.replace` it into place. A reader sees either
 the whole old file or the whole new one, never a half-written one. (Not literally every write:
-`write.py` puts HEAD bodies and the index down with `Path.write_text`, which is non-atomic but
-does follow symlinks, so the clobber problem below does not reach them; they are covered by
-`qq_lock` and by git.)
+`write.py` puts HEAD bodies, the index and journal snapshots down in place with
+`storemode.write_text`/`copy_file`, which are non-atomic but do follow symlinks, so the clobber
+problem below does not reach them; they are covered by `qq_lock` and by git, and storemode, not
+this module, decides their mode.)
 
 WHY THIS IS A MODULE AND NOT AN INLINE IDIOM. `os.replace` does not follow symlinks -- it replaces
 the *link* with a regular file. Nine modules had each hand-rolled the same three lines, so a config
@@ -180,7 +181,7 @@ def _reclaim_stale_temps(parent: str, basename: str) -> None:
     """Remove leftover temps for THIS target that are older than the grace period.
 
     Unique temp names do not self-limit the way the old reused `<target>.tmp` did: every hard kill
-    leaves another one. Sweeping here, at the primitive, covers all fourteen atomic-write call
+    leaves another one. Sweeping here, at the primitive, covers all thirteen atomic-write call
     sites and any future one -- the alternative was a sweeper per directory, and the first
     attempt at that covered only the embedding cache while most sites write to the state
     directory, which nothing swept at all. (That number is gated: tests/py/test_assurance_counts

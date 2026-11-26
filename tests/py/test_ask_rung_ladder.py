@@ -340,7 +340,11 @@ class TestThePrintedAnswerNamesTheRungThatAnswered(_LadderCase):
         printed = render(result)
         self.assertEqual(self._printed_rung(printed), b,
                          "the printed text must name the rung that answered, not the first tried")
-        self.assertNotIn(a, printed)
+        # The first-tried rung appears only on the `stepped past` line, which names it as the
+        # one that FAILED (`asks-reason-names-only-what-it-observed`, 7ec3e05-7) —
+        # never as the rung that answered.
+        rest = [l for l in printed.splitlines() if not l.startswith("stepped past ")]
+        self.assertNotIn(a, "\n".join(rest))
 
     def test_control_a_first_rung_answer_is_printed_as_the_first_rung(self):
         a, b = "http://127.0.0.1:8090", "http://127.0.0.1:11435"

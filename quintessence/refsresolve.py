@@ -50,6 +50,7 @@ import subprocess
 from datetime import datetime, timezone
 
 from .atomicio import atomic_write_lines
+from .config import ConfigError
 from .refs import (RefDriverError, _fp_file, _fp_git, bind_corpus_files, container_ids,
                    parse_bind_corpus, parse_bind_hosts, parse_exclude_roots,
                    parse_repo_aliases, path_excluded)
@@ -412,6 +413,8 @@ def sweep(store: Store) -> dict:
                      "{upgraded} upgraded / {filled} filled / {probe_errors} probe-errors / "
                      "{fp_error_left} fp-error left".format(**counts))
         return counts
+    except ConfigError:
+        raise   # named on the entry point's stderr, not buried in the sweep log
     except Exception as e:
         _log(store, f"sweep: error: {e!r}")
         return counts

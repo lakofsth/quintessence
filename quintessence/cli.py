@@ -21,12 +21,12 @@ import re
 from datetime import datetime, timezone
 from typing import Optional
 
-from . import authgate
+from . import authgate, storemode
 from .config import Config
 from .findings import RATIFY_CHANNEL, FindingsFile, parse_line
 from .heads import count_update_markers, head_meta, legacy_brief, stamp_datetime, stamp_of
 from .refsview import RefsView
-from .store import Store, StorePathError
+from .store import HeadUnreadable, Store, StorePathError, unreadable_line
 
 RESERVED_HEADS = {"RUBRIC", "INDEX"}
 DIGEST_MAX = 12   # matches qq digest's `max=12`
@@ -59,10 +59,23 @@ def _compute_menu_text(store: Store) -> str:
         f"{'-' * 26}-+-{'-' * 20}-+-------",
     ]
     for slug in store.list_head_slugs():
-        text = store.read_head(slug)
+        try:
+            text = store.read_head(slug)
+        except HeadUnreadable:
+            continue   # listed by `qq list`; its meta is not ours to read (render_menu says so)
         updated, essence = head_meta(text)
         lines.append(f"{slug:<26} | {updated:<20} | {essence}")
     return "\n".join(lines) + "\n"
+
+
+def _unreadable_slugs(store: Store) -> "list[str]":
+    out = []
+    for slug in store.list_head_slugs():
+        try:
+            store.read_head(slug)
+        except HeadUnreadable:
+            out.append(slug)
+    return out
 
 
 def render_menu(store: Store) -> str:
@@ -93,7 +106,11 @@ def render_menu(store: Store) -> str:
     if store.index_path.is_file():
         return store.read_index()
     text = _compute_menu_text(store)
-    store.index_path.write_text(text, encoding="utf-8")
+    hidden = _unreadable_slugs(store)
+    if hidden:
+        # A cache built from what THIS user can read would be served to everyone: show, never write.
+        return text + "".join(unreadable_line(h) for h in hidden)
+    storemode.write_text(store, store.index_path, text)
     return text
 
 
@@ -219,19 +236,27 @@ def render_digest(store: Store, config: Config, findings: Optional[FindingsFile]
     pin = config.get_str("QQ_DIGEST_PIN")
     slugs = store.list_head_slugs()
     if pin and pin in slugs:
-        _, ess = head_meta(store.read_head(pin))
-        out.append(f"  {'MAP':<10} {pin:<28} {_truncate_essence(ess)}")
+        try:
+            _, ess = head_meta(store.read_head(pin))
+            out.append(f"  {'MAP':<10} {pin:<28} {_truncate_essence(ess)}")
+        except HeadUnreadable:
+            pass
 
     now = int(datetime.now(timezone.utc).timestamp())
     rows: list[tuple[int, str, str]] = []
+    unreadable = 0
     for slug in slugs:
         if slug == pin:
             continue
-        updated, ess = head_meta(store.read_head(slug))
+        try:
+            updated, ess = head_meta(store.read_head(slug))
+        except HeadUnreadable:
+            unreadable += 1
+            continue
         rows.append((_epoch_of(updated), slug, ess))
     ranked = _rank_by_epoch(rows)
 
-    total = len(slugs)
+    total = len(slugs) - unreadable
     for n, (epoch, slug, ess) in enumerate(ranked, start=1):
         if n > DIGEST_MAX:
             continue
@@ -245,6 +270,8 @@ def render_digest(store: Store, config: Config, findings: Optional[FindingsFile]
         out.append(f"  {agestr:<10} {slug:<28} {_truncate_essence(ess)}")
     if total > DIGEST_MAX:
         out.append(f"  (+{total - DIGEST_MAX} older – run `qq menu`)")
+    if unreadable:
+        out.append(f"  ({unreadable} HEAD(s) exist but are not readable by this user)")
 
     actlog = store.state_dir / "activity.log"
     if actlog.is_file() and actlog.stat().st_size > 0:
@@ -319,8 +346,13 @@ def render_show(store: Store, topics: list[str]) -> str:
     slugs = None
     for t in topics:
         if store.has_head(t):
+            try:
+                text = store.read_head(t)
+            except HeadUnreadable:
+                parts.append(unreadable_line(t))
+                continue
             parts.append(f"===== quintessence: {t} =====\n")
-            parts.append(view.annotate_text(t, store.read_head(t)))
+            parts.append(view.annotate_text(t, text))
             parts.append("\n")
         else:
             if slugs is None:
@@ -333,7 +365,10 @@ def render_show(store: Store, topics: list[str]) -> str:
 def brief_one(store: Store, topic: str, view: "Optional[RefsView]" = None) -> str:
     f = store.head_path(topic)
     if f.is_file():
-        text = store.read_head(topic)
+        try:
+            text = store.read_head(topic)
+        except HeadUnreadable:
+            return unreadable_line(topic)
         tot, printed = legacy_brief(text)
         if view is None:
             view = RefsView(store.config)
@@ -474,8 +509,13 @@ def render_findings_next(store: Store, config: Config, findings: FindingsFile) -
 
     if finding.cls == "T1 size" and "head" in finding.fields:
         h = finding.fields["head"]
+        text = None
         if store.has_head(h):
-            text = store.read_head(h)
+            try:
+                text = store.read_head(h)
+            except HeadUnreadable:
+                out += unreadable_line(h) + "\n"
+        if text is not None:
             size = len(text.encode("utf-8"))
             n_upd = count_update_markers(text)
             out += f"HEAD {h}: {size} bytes total, {n_upd} update-lines\n"
@@ -570,6 +610,7 @@ usage: qq [command] [args]                     (no command = menu)
   reconcile [--explain]    config-drift only: live config knobs vs HEAD essences + memory facts + docs (read-only)
   waveoff <memory> <head>  adjudicate a [T2 stale?] pair compatible (or `--head <head>` to bulk-clear)
   reindex                  regenerate INDEX.md from the HEADs
+  modes                    list store files readable by other accounts (and withheld/.git ones by the group); exit 1 on any
   path <topic>             print the HEAD's file path (resolved across the search path)
   memdir [--global]        print the write-target store's atomic-fact memory dir (where a project's facts go)
   init [dir]               create the USER store (git + write-path hooks) at dir or $QUINTESSENCE_DIR; records it as the global default

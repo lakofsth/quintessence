@@ -17,6 +17,8 @@ from quintessence import cli
 from quintessence.config import Config
 from quintessence.findings import FindingsFile
 from quintessence.store import Store
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 GOLD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures", "surface-freeze")
 
@@ -96,9 +98,9 @@ class TestMenu(unittest.TestCase):
             with self.assertRaises(cli.StorePathError) as ctx:
                 cli.render_menu(store)
             msg = str(ctx.exception)
-            self.assertIn("store dir missing", msg)
+            self.assertIn("store dir missing", unrooted(msg))
             self.assertIn(str(store.qdir), msg)
-            self.assertIn("qq init", msg)
+            self.assertIn("qq init", unrooted(msg))
 
     def test_existing_index_is_served_verbatim_even_if_stale(self):
         """Port of qq's `[ -f "$INDEX" ] || reindex; cat "$INDEX"` — caught by live-store
@@ -487,10 +489,10 @@ class TestFindingsRendering(unittest.TestCase):
                 "2026-06-01T00:00:00Z, sim 0.71) — verify the memory's claims against the "
                 "HEAD; edit or wave off (`qq waveoff betamem beta`)."])
             out = cli.render_findings_next(store, store.config, ff)
-            self.assertIn("----- memory: betamem (full body) -----", out)
-            self.assertIn("body", out)
-            self.assertIn("compatible, not stale:  qq waveoff betamem beta", out)
-            self.assertIn("===== quintessence: beta (BRIEF", out)
+            self.assertIn("----- memory: betamem (full body) -----", unrooted(out))
+            self.assertIn("body", unrooted(out))
+            self.assertIn("compatible, not stale:  qq waveoff betamem beta", unrooted(out))
+            self.assertIn("===== quintessence: beta (BRIEF", unrooted(out))
 
     def test_render_findings_next_t1_size_missing_head_skips_bytes_line(self):
         import tempfile
@@ -583,8 +585,8 @@ class TestFact(unittest.TestCase):
                 with open(os.path.join(store.memdir, f"{n}.md"), "w") as f:
                     f.write("x\n")
             out = cli.render_fact(store, "user_natonality")  # typo
-            self.assertIn("no memory fact 'user_natonality'", out)
-            self.assertIn("user_nationality", out)          # difflib suggestion
+            self.assertIn("no memory fact 'user_natonality'", unrooted(out))
+            self.assertIn("user_nationality", unrooted(out))          # difflib suggestion
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ periodic mid-build cache checkpoint (grounded finding 2026-07-03: a killed long 
 lose already-embedded vectors), the orphan-decay + reap-guard, and build_index()'s corpus-
 signature revalidation (the property the long-lived MCP server depends on)."""
 import errno
+import gc
 import hashlib
 import io
 import json
@@ -18,12 +19,16 @@ import time
 import unittest
 import unittest.mock
 import uuid
+import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from quintessence.config import Config
 from quintessence import search as searchmod
 from quintessence.search import SearchIndex, cache_identity, identity_cache_path
+from quintessence import vecstore
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 def _nonce_slug(stem: str) -> str:
@@ -34,6 +39,20 @@ def _nonce_slug(stem: str) -> str:
         slug = f"{stem}-{uuid.uuid4().hex[:12]}"
         if slug not in scratch:
             return slug
+
+
+def read_store(path: str) -> dict:
+    """The vector store at `path` as {key: [float, ...]} — the store is binary
+    (quintessence.vecstore), so a test reads it through the store's own reader."""
+    vc = vecstore.read(path)
+    assert vc is not None, f"no vector store at {path}"
+    return vc.to_dict()
+
+
+def as_float32(d: dict) -> dict:
+    """`d` with every value rounded to float32, the precision the store keeps."""
+    import array
+    return {k: array.array("f", v).tolist() for k, v in d.items()}
 
 
 def make_index(base: str, **overrides) -> SearchIndex:
@@ -196,21 +215,21 @@ class TestLegacyCacheMigration(unittest.TestCase):
                 json.dump(legacy, f)
 
             used = []
-            real = searchmod.atomic_write
+            real = vecstore.atomic_write
 
             def spy(path, *a, **k):
                 used.append(path)
                 return real(path, *a, **k)
 
             idx.embed = FakeEmbedder()
-            with unittest.mock.patch.object(searchmod, "atomic_write", spy):
+            with unittest.mock.patch.object(vecstore, "atomic_write", spy):
                 idx.build_index()
 
             self.assertIn(idx.cache_path, used,
                           "the migration must write the identity cache through atomicio, not "
                           "truncate it in place")
-            with open(idx.cache_path) as f:
-                self.assertEqual(json.load(f), legacy, "content must survive the copy intact")
+            self.assertEqual(read_store(idx.cache_path), as_float32(legacy),
+                             "content must survive the conversion intact, to float32 precision")
 
     def test_migration_carries_the_legacy_cache_s_permission_bits(self):
         """Fourteenth pass, F1. `shutil.copy2` carried the source's MODE as well as its mtime,
@@ -353,8 +372,7 @@ class TestCheckpointing(unittest.TestCase):
 
                 # the FIRST checkpoint (3 embeds) must be on disk despite the later crash
                 self.assertTrue(os.path.exists(idx.cache_path))
-                with open(idx.cache_path) as f:
-                    checkpointed = json.load(f)
+                checkpointed = read_store(idx.cache_path)
                 self.assertEqual(len(checkpointed), 3, "only the first full checkpoint window should be persisted")
 
                 # a fresh build resumes: only the REMAINING (uncached) chunks are embedded
@@ -375,8 +393,7 @@ class TestCheckpointing(unittest.TestCase):
             idx._save_cache({"a": [1, 2, 3]})
             self.assertTrue(os.path.exists(idx.cache_path))
             self.assertFalse(os.path.exists(idx.cache_path + ".tmp"), "tmp file must not survive a completed save")
-            with open(idx.cache_path) as f:
-                self.assertEqual(json.load(f), {"a": [1, 2, 3]})
+            self.assertEqual(read_store(idx.cache_path), {"a": [1, 2, 3]})
 
 
 class TestConcurrentCacheLocking(unittest.TestCase):
@@ -408,8 +425,7 @@ class TestConcurrentCacheLocking(unittest.TestCase):
             self.assertEqual(merged_b, {"keyA": [1.0], "keyB": [2.0]},
                               "B's checkpoint must MERGE with A's on-disk save, not clobber it")
 
-            with open(idxA.cache_path) as f:
-                on_disk = json.load(f)
+            on_disk = read_store(idxA.cache_path)
             self.assertEqual(on_disk, {"keyA": [1.0], "keyB": [2.0]})
 
     def test_final_save_merges_a_concurrent_checkpoint(self):
@@ -426,8 +442,7 @@ class TestConcurrentCacheLocking(unittest.TestCase):
 
             idxA._final_save_locked(pending={"keyA": [1.0]}, live={"keyA", "keyB"},
                                      miss=1, n_before=0)
-            with open(idxA.cache_path) as f:
-                on_disk = json.load(f)
+            on_disk = read_store(idxA.cache_path)
             self.assertEqual(on_disk, {"keyA": [1.0], "keyB": [9.0]},
                               "A's final save must merge B's checkpoint, not overwrite it")
 
@@ -586,8 +601,9 @@ class TestOrphanDecayAndReapGuard(unittest.TestCase):
             live = {"k0"}   # k1 newly orphaned this run -> 1/2 == 50%, not > 50%, guard passes-through
             out = idx._reap(cache, live)
             self.assertEqual(set(out), {"k0"})
-            with open(idx._orphan_ages_path()) as f:
-                ages = json.load(f)
+            # No orphan is left to track, and none was tracked before: the sidecar is written
+            # only when its contents change, so it may be absent; read it as the index does.
+            ages = idx._load_orphan_ages()
             self.assertEqual(ages, {}, "reap fired (guard didn't block) so nothing is left to track")
 
     def _index_whose_sidecar_is_one_byte_too_long(self, base: str):
@@ -640,10 +656,10 @@ class TestOrphanDecayAndReapGuard(unittest.TestCase):
                              "the write is genuinely refused — this test is about the silence, "
                              "not about making the write succeed")
             line = err.getvalue()
-            self.assertIn("orphan-ages sidecar", line,
+            self.assertIn("orphan-ages sidecar", unrooted(line),
                           f"the refusal must reach the operator, not die in a `pass`: {line!r}")
             for number in ("17", str(edge + 1), str(limit), str(edge)):
-                self.assertIn(number, line,
+                self.assertIn(number, unrooted(line),
                               f"and must carry the arithmetic — {number} missing from {line!r}")
 
     def test_a_reap_still_finishes_when_its_sidecar_cannot_be_written(self):
@@ -1504,9 +1520,20 @@ class TestCorpusConfigShortlabel(unittest.TestCase):
             idx = make_index(base, QQ_CORPUS_CONFIG=cfg)
             idx.embed = FakeEmbedder()
             err = io.StringIO()
-            with unittest.mock.patch("sys.stderr", err):
-                idx.build_index()
-            self.assertNotIn("produced 0 chunks", err.getvalue())
+            # A file handle the zero-chunk path leaves open is a ResourceWarning, which reaches
+            # stderr under unittest and is swallowed under pytest. A warning raised from a
+            # finalizer becomes an "unraisable" exception, so record both channels here and
+            # fail on either: the verdict then does not depend on the runner.
+            leaks = []
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+                with unittest.mock.patch("sys.stderr", err), \
+                        unittest.mock.patch("sys.unraisablehook", lambda u: leaks.append(u)):
+                    idx.build_index()
+                    gc.collect()
+            leaks += [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(leaks, [], "build_index left a file handle open")
+            self.assertNotIn("produced 0 chunks", unrooted(err.getvalue()))
 
 
 if __name__ == "__main__":

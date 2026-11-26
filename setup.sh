@@ -88,7 +88,18 @@ _cfg_pref QQ_MEMDIR "${_mem_explicit:-}" "$QQ_MEMDIR"
 # ---- 3. (opt-in) idempotently wire the 5 qq hooks into settings.json ----------------------
 if [ "$WIRE" -eq 1 ]; then
   command -v python3 >/dev/null || { echo "  ✗ --wire-claude needs python3"; exit 1; }
-  HERE="$HERE" CLAUDE_SETTINGS="$CLAUDE_SETTINGS" python3 - <<'PY'
+  # The idle-autosave entry's timeout follows the configured QQ_IDLE_AUTOSAVE_DELAY/POLL: the hook
+  # itself says what it needs (DELAY + POLL + headroom), or refuses the settings by name. A refusal
+  # is printed here, where the operator is looking, and the entry gets the default's timeout.
+  # INVARIANTS.md: every-idle-autosave-setting-fires-as-configured-or-is-refused-where-the-operator-sees-it.
+  # (stdout is the number on success; on a refusal stdout is empty and stderr is the reason.)
+  if _idle_req="$(bash "$HERE/idle-autosave.sh" --required-timeout </dev/null 2>&1)"; then :
+  else
+    echo "  ✗ idle-autosave: ${_idle_req:-its settings cannot be read}"
+    echo "    the autosave will refuse to arm (and say so in each session) until this is fixed"
+    _idle_req=""
+  fi
+  HERE="$HERE" CLAUDE_SETTINGS="$CLAUDE_SETTINGS" IDLE_REQUIRED_TIMEOUT="$_idle_req" python3 - <<'PY'
 import json, os, shlex, shutil, stat, sys, time
 here = os.environ["HERE"]; path = os.environ["CLAUDE_SETTINGS"]
 # Desired qq hooks: (event, matcher-or-None, command, [substrings that ID an existing qq hook to
@@ -99,10 +110,22 @@ here = os.environ["HERE"]; path = os.environ["CLAUDE_SETTINGS"]
 def _hook(rel):
     return "bash " + shlex.quote(os.path.join(here, rel))
 # Extra hook-entry fields the idle-autosave Stop hook needs. It polls for up to QQ_IDLE_AUTOSAVE_DELAY
-# (3000 s) of quiet, so it must be async, its exit 2 must rewake the session, and the timeout must
-# exceed the delay. Reconciled key-by-key onto an existing entry, siblings preserved.
-_IDLE_EXTRA = {"timeout": 3600, "async": True, "asyncRewake": True,
-               "rewakeMessage": "Idle-checkpoint (auto):"}
+# (3000 s) of quiet, so it must be async and its exit 2 must rewake the session. Reconciled
+# key-by-key onto an existing entry, siblings preserved. Its TIMEOUT is not a constant: it is what
+# `idle-autosave.sh --required-timeout` printed for the configured DELAY/POLL (3600 at the defaults,
+# and when the settings were refused above), raised to that when lower and KEPT when the operator
+# set it higher; the command carries the same number as `--timeout N`, which is how the hook knows
+# its own deadline. Before the idle-autosave series this was a fixed 3600 written over the entry on every run, so a
+# raised DELAY was killed by the timeout and a raised timeout was undone by the next run.
+_IDLE_DEFAULT_TIMEOUT = 3600
+_IDLE_EXTRA = {"async": True, "asyncRewake": True, "rewakeMessage": "Idle-checkpoint (auto):"}
+_req = os.environ.get("IDLE_REQUIRED_TIMEOUT", "")
+_IDLE_REQUIRED = int(_req) if _req.isascii() and _req.isdigit() else _IDLE_DEFAULT_TIMEOUT
+def _idle_timeout(current):
+    """The timeout an idle-autosave entry gets: the required one, or a larger one already there."""
+    if type(current) is int and current >= _IDLE_REQUIRED:
+        return current
+    return _IDLE_REQUIRED
 desired = [
   ("SessionStart",   None,   _hook("hooks/inject-contract.sh"),
        ["inject-contract.sh", "CONTINUITY DISCIPLINE", "CONTRACT.md"]),
@@ -132,21 +155,44 @@ s.setdefault("hooks", {})
 changed = []
 for event, matcher, cmd, recog, *_extra in desired:
     extra = _extra[0] if _extra else {}
+    idle = extra is _IDLE_EXTRA
     groups = s["hooks"].setdefault(event, [])
     found = False
     for g in groups:
         for h in g.get("hooks", []):
             if h.get("type") == "command" and any(r in h.get("command", "") for r in recog):
                 found = True
-                if h["command"] != cmd:
-                    h["command"] = cmd            # repoint; preserve sibling keys (asyncRewake etc.)
-                    changed.append(f"{event}: repointed → qq dist")
-                for k, v in extra.items():
+                want, fields = cmd, dict(extra)
+                if idle:
+                    t = _idle_timeout(h.get("timeout"))
+                    fields["timeout"] = t
+                    want = f"{cmd} --timeout {t}"
+                    if t != h.get("timeout"):
+                        changed.append(f"{event}: idle-autosave.sh timeout {h.get('timeout', 'unset')} → {t} "
+                                       f"(needs {_IDLE_REQUIRED} for the configured delay)")
+                    elif t > _IDLE_REQUIRED:
+                        print(f"  = idle-autosave.sh timeout {t} kept (above the {_IDLE_REQUIRED} the configured delay needs)")
+                if h["command"] != want:
+                    base_moved = not h["command"].startswith(cmd)
+                    h["command"] = want           # repoint; preserve sibling keys (asyncRewake etc.)
+                    if base_moved or not idle:
+                        changed.append(f"{event}: repointed → qq dist")
+                    else:
+                        changed.append(f"{event}: idle-autosave.sh --timeout argument set to {fields['timeout']}")
+                for k, v in fields.items():
+                    if k == "timeout" and idle:
+                        h[k] = v
+                        continue
                     if h.get(k) != v:
                         h[k] = v
                         changed.append(f"{event}: {os.path.basename(shlex.split(cmd)[-1])} {k} set")
     if not found:
-        grp = {"hooks": [{"type": "command", "command": cmd, **extra}]}
+        fields = dict(extra)
+        want = cmd
+        if idle:
+            fields["timeout"] = _IDLE_REQUIRED
+            want = f"{cmd} --timeout {_IDLE_REQUIRED}"
+        grp = {"hooks": [{"type": "command", "command": want, **fields}]}
         if matcher: grp["matcher"] = matcher
         groups.append(grp)
         changed.append(f"{event}: added qq hook")

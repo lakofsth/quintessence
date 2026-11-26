@@ -25,6 +25,8 @@ from quintessence.remotepolicy import (  # noqa: E402
     DenyListUnavailable,
     RemotePolicy,
 )
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 GREEN = "flowtun-stack"
 CROWN = "covert-channel-lab"
@@ -98,7 +100,7 @@ class FreshInstallStartupTest(unittest.TestCase):
             p.preflight()
         msg = str(cm.exception)
         self.assertIn(withheld, msg)
-        self.assertIn("cannot be read", msg)
+        self.assertIn("cannot be read", unrooted(msg))
 
     def test_crown_absent_message_says_not_found(self):
         """When the never-shared list does not exist, the message says the file was not found,
@@ -109,9 +111,9 @@ class FreshInstallStartupTest(unittest.TestCase):
         with self.assertRaises(DenyListUnavailable) as cm:
             p.preflight()
         msg = str(cm.exception)
-        self.assertIn("not found", msg)
+        self.assertIn("not found", unrooted(msg))
         self.assertIn(self._crown_path(), msg)
-        self.assertIn("empty file", msg)
+        self.assertIn("empty file", unrooted(msg))
 
 
 class ExplicitWithheldListConfigTest(unittest.TestCase):
@@ -148,7 +150,7 @@ class ExplicitWithheldListConfigTest(unittest.TestCase):
         with self.assertRaises(DenyListUnavailable) as cm:
             p.preflight()
         msg = str(cm.exception)
-        self.assertIn("not found", msg)
+        self.assertIn("not found", unrooted(msg))
         self.assertIn(missing, msg)
 
     @unittest.skipIf(os.getuid() == 0, "cannot restrict file permissions as root")
@@ -168,7 +170,7 @@ class ExplicitWithheldListConfigTest(unittest.TestCase):
         with self.assertRaises(DenyListUnavailable) as cm:
             p.preflight()
         msg = str(cm.exception)
-        self.assertIn("cannot be read", msg)
+        self.assertIn("cannot be read", unrooted(msg))
         self.assertIn(withheld_file, msg)
 
     def test_explicit_withheld_list_present_works_as_before(self):
@@ -230,7 +232,7 @@ class CrownJewelsAlwaysFailClosedTest(unittest.TestCase):
         with self.assertRaises(DenyListUnavailable) as cm:
             p.preflight()
         msg = str(cm.exception)
-        self.assertIn("cannot be read", msg)
+        self.assertIn("cannot be read", unrooted(msg))
         # The message names fixture paths under TMPDIR; the word is read with them taken out, so the
         # scratch directory's name cannot decide it (tests/INVARIANTS.md
         # a-test-oracle-over-paths-does-not-read-the-scratch-directory-name).
@@ -253,7 +255,7 @@ class CrownJewelsAlwaysFailClosedTest(unittest.TestCase):
         with self.assertRaises(DenyListUnavailable) as cm:
             p.preflight()
         msg = str(cm.exception)
-        self.assertIn("cannot be read", msg)
+        self.assertIn("cannot be read", unrooted(msg))
         self.assertIn(withheld, msg)
 
     def test_crown_absent_at_default_is_fatal(self):

@@ -30,6 +30,8 @@ sys.path.insert(0, ENGINE)
 from quintessence.checks import persist_findings
 from quintessence.config import Config
 from quintessence.store import LockTimeout, Store, state_lock
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 FINDINGS_SH = os.path.join(ENGINE, "findings.sh")
 
@@ -83,8 +85,8 @@ class TestPythonHoldsBashContends(unittest.TestCase):
             # genuinely contended on OUR lock, not raced past it)
             self.assertGreaterEqual(elapsed, 0.9)
             self.assertLess(elapsed, 10)
-            self.assertIn("timed out", result.stderr)
-            self.assertIn("state lock", result.stderr)
+            self.assertIn("timed out", unrooted(result.stderr))
+            self.assertIn("state lock", unrooted(result.stderr))
             self.assertIn("rc=1", result.stdout)
             findings_path = os.path.join(str(store.state_dir), "pending-findings.md")
             self.assertFalse(os.path.exists(findings_path),

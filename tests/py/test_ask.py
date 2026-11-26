@@ -16,6 +16,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from quintessence import ask as ask_module
 from quintessence.config import Config
 from quintessence.ask import Ask, render, RETRIEVAL_DEGRADED_WARNING
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 class FakeIndex:
@@ -423,8 +425,8 @@ class TestRecencySignals(unittest.TestCase):
             hit = self._hit(path=rel, text="chunk without the update line")
             asker = make_ask(base, [])
             evidence, _sources = asker.build_evidence([hit], 10_000)
-            self.assertIn("newest-update:", evidence)
-            self.assertIn("> updated: 2026-07-30T09:00Z major change", evidence)
+            self.assertIn("newest-update:", unrooted(evidence))
+            self.assertIn("> updated: 2026-07-30T09:00Z major change", unrooted(evidence))
 
     def test_evidence_suppresses_newest_update_when_chunk_contains_it(self):
         home = os.path.expanduser("~")
@@ -437,7 +439,7 @@ class TestRecencySignals(unittest.TestCase):
             hit = self._hit(path=rel, text=f"chunk with {newest} already in it")
             asker = make_ask(base, [])
             evidence, _sources = asker.build_evidence([hit], 10_000)
-            self.assertNotIn("newest-update:", evidence)
+            self.assertNotIn("newest-update:", unrooted(evidence))
 
     def test_evidence_newest_update_truncated_at_cap(self):
         home = os.path.expanduser("~")
@@ -450,7 +452,7 @@ class TestRecencySignals(unittest.TestCase):
             hit = self._hit(path=rel, text="short chunk")
             asker = make_ask(base, [])
             evidence, _sources = asker.build_evidence([hit], 10_000)
-            self.assertIn("newest-update:", evidence)
+            self.assertIn("newest-update:", unrooted(evidence))
             for line in evidence.split("\n"):
                 if line.startswith("newest-update:"):
                     content = line[len("newest-update: "):]
@@ -852,3 +854,48 @@ class TestWholeNumberValueSpellings(unittest.TestCase):
                     self._assert_unconfigured(
                         asker, self.OTHER_URL, key,
                         f"{key}: bogus {value!r} beside a good entry must be skipped, not fatal")
+
+    def test_a_value_int_cannot_convert_is_skipped_not_fatal(self):
+        # `[0-9]+` passes any number of digits, and CPython's int() refuses more
+        # than 4300 of them (the int/str conversion limit) with ValueError. Unguarded, that
+        # raised out of Ask.__init__ — one pasted line took down qq ask and both MCP servers
+        # that build an Ask at import. It is an unusable entry like any other: skipped.
+        huge = "1" * 5000
+        self.assertEqual(ask_module._url_int_entries([f"{self.OTHER_URL}={huge}"]), {})
+        for key in self.WHOLE_NUMBER_KEYS:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as base:
+                asker = make_ask(base, [],
+                                 **{key: f"{self.PINNED_URL}=1,{self.OTHER_URL}={huge}"})
+                if key == "QQ_ASK_SLOTS":
+                    self.assertEqual(asker._slot_for(self.PINNED_URL), 1)
+                else:
+                    self.assertEqual(asker._budget_for(self.PINNED_URL), 1)
+                self._assert_unconfigured(asker, self.OTHER_URL, key,
+                                          f"{key}: a 5000-digit value must be skipped")
+
+    def test_no_single_malformed_list_entry_stops_ask_from_starting(self):
+        # `asks-reason-names-only-what-it-observed`, its config clause, quantified over the
+        # DERIVATION rather than the two keys remembered: every list key Ask.__init__ reads
+        # (`config.get_list("<KEY>")`, walked from its own AST), each given one malformed
+        # entry beside a good one, must still construct.
+        import ast
+        import inspect
+        import textwrap
+        tree = ast.parse(textwrap.dedent(inspect.getsource(Ask.__init__)))
+        keys = sorted({c.args[0].value for c in ast.walk(tree)
+                       if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+                       and c.func.attr == "get_list" and c.args
+                       and isinstance(c.args[0], ast.Constant)})
+        self.assertGreaterEqual(len(keys), 4, f"the walk stopped seeing get_list calls: {keys}")
+        bad_entries = ("u=" + "1" * 5000, "=", "no-separator", "u=", "u==1", "=1", "u=\x00")
+        for key in keys:
+            for bad in bad_entries:
+                with self.subTest(key=key, bad=bad[:12]), tempfile.TemporaryDirectory() as base:
+                    make_ask(base, [], **{key: f"{self.PINNED_URL}=1,{bad}"})
+
+    def test_control_a_long_value_int_can_convert_is_still_read(self):
+        # The skip is for what int() refuses, not a length cap: a 30-digit whole number is a
+        # whole number, and the grammar reads it.
+        long_ok = "1" * 30
+        self.assertEqual(ask_module._url_int_entries([f"{self.OTHER_URL}={long_ok}"]),
+                         {self.OTHER_URL: int(long_ok)})

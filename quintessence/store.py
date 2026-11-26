@@ -35,6 +35,17 @@ class LockTimeout(Exception):
     """Raised by state_lock() when the lock could not be acquired within the timeout."""
 
 
+class HeadUnreadable(PermissionError):
+    """The HEAD exists but this user may not read it (a 0600 HEAD withheld from the worker uid).
+    A PermissionError subclass, so `except OSError` sites keep catching it; every reader that
+    handles a MISSING HEAD must handle this one too, with `unreadable_line` below — distinct
+    wording, same exit status. Never a reason to widen a mode."""
+
+
+def unreadable_line(topic: str) -> str:
+    return f"----- HEAD for '{topic}' exists but is not readable by this user (skipping) -----\n"
+
+
 class StorePathError(ValueError):
     """A topic/slug that would resolve to a path outside the store tree (traversal guard).
     Subclasses ValueError so existing `except ValueError` sites still catch it; the qq
@@ -152,7 +163,11 @@ class Store:
         return out
 
     def read_head(self, slug: str) -> str:
-        return self.head_path(slug).read_text(encoding="utf-8", errors="replace")
+        p = self.head_path(slug)
+        try:
+            return p.read_text(encoding="utf-8", errors="replace")
+        except PermissionError as e:
+            raise HeadUnreadable(e.errno, e.strerror, str(p)) from e
 
     def read_index(self) -> str:
         """Raw content of INDEX.md (the menu cache) — matches `cat "$INDEX"`, byte-for-byte,
@@ -273,7 +288,8 @@ class CompositeStore:
 
 
 @contextlib.contextmanager
-def acquire_flock(lock_path: Path, wait: float, timeout_message: str) -> Iterator[None]:
+def acquire_flock(lock_path: Path, wait: float, timeout_message: str,
+                  mode: int = 0o644) -> Iterator[None]:
     """Shared flock-with-timeout primitive (extracted from `state_lock` during P5 — one
     flock-with-timeout mechanism, not two copies to keep in sync): fcntl.flock on
     `lock_path`, blocking (via a bounded poll, not a signal-based alarm) up to `wait` seconds
@@ -284,7 +300,7 @@ def acquire_flock(lock_path: Path, wait: float, timeout_message: str) -> Iterato
     Behavior-preserving extraction: `state_lock`'s own signature/contract/message text are
     unchanged (see tests/py/test_store.py's existing TestStateLock suite)."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, mode)   # `mode`: a store lock is 0600
     try:
         deadline = time.monotonic() + wait
         while True:

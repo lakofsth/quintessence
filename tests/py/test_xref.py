@@ -20,6 +20,8 @@ ENGINE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 from quintessence.config import Config
 from quintessence.search import SearchIndex
 from quintessence.xref import Xref
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 def make_xref(base: str, **overrides) -> Xref:
@@ -150,10 +152,10 @@ class TestWaveoffRoundTrip(unittest.TestCase):
             self.assertIn(("m1", "h1"), xr.load_waveoffs(), "and its own write must have landed")
             self.assertFalse(os.path.exists(content))
             line = err.getvalue()
-            self.assertIn("xref content store", line,
+            self.assertIn("xref content store", unrooted(line),
                           f"the refusal must reach the operator: {line!r}")
             for number in ("17", str(edge + 1), str(limit), str(edge)):
-                self.assertIn(number, line,
+                self.assertIn(number, unrooted(line),
                               f"and carry the arithmetic — {number} missing from {line!r}")
 
     def test_waveoff_unknown_memory_raises(self):

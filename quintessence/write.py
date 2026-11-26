@@ -36,7 +36,6 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import shutil
 import signal
 import subprocess
 import threading
@@ -46,13 +45,16 @@ from typing import Callable, Optional
 
 from . import agentid, authgate
 from .checks import compute_index_text
+from .config import ConfigError
 from .findings import Finding
 from .heads import (FENCE_CLOSED, UpdateItem, canonical_newlines, count_update_markers,
                     fence_toggle, is_body_header, is_essence_marker, is_update_marker,
                     parse as parse_head, split_stamped, stamp_datetime, stamp_of,
                     update_lines as head_update_lines, update_marker_flags)
 from .refs import bind_write
-from .store import LockTimeout, Store, acquire_flock, state_lock
+from . import storemode
+from .storemode import STORE_GIT_UMASK
+from .store import HeadUnreadable, LockTimeout, Store, acquire_flock, state_lock
 
 
 class WriteError(Exception):
@@ -119,7 +121,7 @@ def qq_lock(store: Store, wait: Optional[float] = None):
     lock_path = store.qdir / ".qq.lock"
     with acquire_flock(lock_path, wait,
                         f"qq: timed out after {wait:g}s waiting for the qq lock "
-                        f"(another session is writing)"):
+                        f"(another session is writing)", mode=storemode.OWNER_ONLY):
         yield
 
 
@@ -168,7 +170,7 @@ def _preexec():
 
 def _rev_parse_head(qdir: Path) -> str:
     r = subprocess.run(["git", "-C", str(qdir), "rev-parse", "HEAD"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, umask=STORE_GIT_UMASK)
     return r.stdout.strip() if r.returncode == 0 else "none"
 
 
@@ -177,7 +179,7 @@ def _show_diff(qdir: Path, rev: str, rel: str) -> str:
     echo (`git --no-pager show --color=always --format='' <rev> -- <rel>`), `|| true` on
     failure (matches bash: never fatal)."""
     r = subprocess.run(["git", "-C", str(qdir), "--no-pager", "show", "--color=always",
-                         "--format=", rev, "--", rel], capture_output=True, text=True)
+                         "--format=", rev, "--", rel], capture_output=True, text=True, umask=STORE_GIT_UMASK)
     return r.stdout if r.returncode == 0 else ""
 
 
@@ -208,7 +210,7 @@ def commit_push(store: Store, msg: str, paths: list[str]) -> tuple[bool, Optiona
     # first draft carrying an origin-collecting branch that was doubly dead: it could only
     # fire when the origin was already in `paths`, into a list nothing consumed.
     status = subprocess.run(["git", "-C", qdir, "status", "--porcelain", "-z", "--", *paths],
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, umask=STORE_GIT_UMASK)
     entries = [e for e in status.stdout.split("\0") if e]
     need_add: list[str] = []
     i = 0
@@ -223,7 +225,7 @@ def commit_push(store: Store, msg: str, paths: list[str]) -> tuple[bool, Optiona
     if not entries:
         return False, f"qq: no changes to commit for {' '.join(paths)}"
     add = subprocess.run(["git", "-C", qdir, "add", "--", *need_add], capture_output=True,
-                          preexec_fn=_preexec()) if need_add else None
+                          preexec_fn=_preexec(), umask=STORE_GIT_UMASK) if need_add else None
     if add is not None and add.returncode != 0:
         err = (add.stderr or b"").decode("utf-8", "replace").strip()
         if "index.lock" in err:
@@ -237,7 +239,7 @@ def commit_push(store: Store, msg: str, paths: list[str]) -> tuple[bool, Optiona
     env = dict(os.environ)
     env["QQ_WRITE_TXN"] = str(os.getpid())
     commit = subprocess.run(["git", "-C", qdir, "commit", "--quiet", "-m", msg, "--", *paths],
-                            env=env, capture_output=True, preexec_fn=_preexec())
+                            env=env, capture_output=True, preexec_fn=_preexec(), umask=STORE_GIT_UMASK)
     if commit.returncode != 0:
         # The file is staged but the commit failed. The overwhelmingly common cause on a fresh
         # box/container/CI is a missing git author identity (git exits 128 with "please tell me
@@ -272,7 +274,7 @@ def _unstage(store: Store, paths: list[str]) -> None:
     post-fix hunt). Best-effort: a rollback must never raise over its own cleanup."""
     try:
         subprocess.run(["git", "-C", str(store.qdir), "reset", "--quiet", "--", *paths],
-                        capture_output=True)
+                        capture_output=True, umask=STORE_GIT_UMASK)
     except Exception:
         pass
 
@@ -289,6 +291,8 @@ def _append_activity_log(store: Store, topic: str) -> None:
             store.state_dir.mkdir(parents=True, exist_ok=True)
             with open(store.state_dir / "activity.log", "a", encoding="utf-8") as fh:
                 fh.write(f"{ts}\t{topic}\n")
+    except ConfigError:
+        raise   # fail-open covers a lock timeout or I/O, not a config value the reader refuses
     except Exception:
         pass
 
@@ -297,7 +301,7 @@ def _write_index_file(store: Store) -> None:
     """Unlocked local write of INDEX.md's fresh content — matches bash's `reindex()`
     (`reindex_to "$INDEX"`), which is itself lock-free (the CALLER commits it under a lock,
     e.g. `finalize`'s own `qq_lock_acquire`, or the check --write auto-fix below)."""
-    store.index_path.write_text(compute_index_text(store), encoding="utf-8")
+    storemode.write_text(store, store.index_path, compute_index_text(store))
 
 
 # ---- qq-write engine (a port of the qq-write transaction; the legacy binary stays as an
@@ -585,7 +589,7 @@ def _absorb_out_of_band(store: Store, rel: str, also: "Optional[list[str]]" = No
     behind to wedge the next verb — 0845bb0 review finding)."""
     dirty = subprocess.run(
         ["git", "-C", str(store.qdir), "status", "--porcelain", "--", rel],
-        capture_output=True, text=True)
+        capture_output=True, text=True, umask=STORE_GIT_UMASK)
     if dirty.stdout.strip():
         commit_push(store, f"qq: absorb out-of-band edit to {rel}", [rel, *(also or [])])
 
@@ -613,7 +617,7 @@ def _absorb_all_heads_out_of_band(store: Store) -> None:
     into history to attribute. Call under the write lock."""
     porcelain = subprocess.run(
         ["git", "-C", str(store.qdir), "status", "--porcelain", "-z"],
-        capture_output=True, text=True)
+        capture_output=True, text=True, umask=STORE_GIT_UMASK)
     entries = [e for e in porcelain.stdout.split("\0") if e]
     i = 0
     while i < len(entries):
@@ -634,6 +638,23 @@ def _absorb_all_heads_out_of_band(store: Store) -> None:
         _absorb_out_of_band(store, primary, also=[other] if other is not None else None)
 
 
+def _read_head_file(path: Path) -> str:
+    """Read a HEAD-tree file the way Store.read_head does: a PermissionError becomes
+    HeadUnreadable (qq's backstop turns it into a line + exit 1), never a traceback."""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except PermissionError as e:
+        raise HeadUnreadable(e.errno, e.strerror, str(path)) from e
+
+
+def _refuse_unreadable(path: Path, label: str, topic: str, code: int) -> None:
+    """Refuse, before any side effect, a verb whose HEAD exists but this user may not read
+    (a 0600 HEAD withheld from the worker uid) — same exit status as that verb's
+    missing-HEAD refusal, wording distinct from it. Never changes a mode."""
+    if path.is_file() and not os.access(path, os.R_OK):
+        raise WriteError(f"{label}: HEAD '{topic}' exists but is not readable by this user", code)
+
+
 def _shrink_guard(abs_path: Path, new_content: str, rel: str, topic_hint: str) -> None:
     """REPLACE-mode-only guard against the classic mistake (piping only a new paragraph, which
     silently wipes the rest of a HEAD): refuse a >50% shrink of a non-trivial (>800B) file UNLESS
@@ -642,7 +663,7 @@ def _shrink_guard(abs_path: Path, new_content: str, rel: str, topic_hint: str) -
     old_bytes = abs_path.stat().st_size
     new_bytes = len(new_content.encode("utf-8"))
     if old_bytes > 800 and new_bytes < old_bytes // 2:
-        old_text = abs_path.read_text(encoding="utf-8", errors="replace")
+        old_text = _read_head_file(abs_path)
         old_h1 = old_text.split("\n", 1)[0]
         new_h1 = new_content.split("\n", 1)[0]
         if new_h1 == old_h1 and new_h1.startswith("# "):
@@ -660,11 +681,11 @@ def _check_base(store: Store, base: str, before: str, rel: str, topic_hint: str)
     commit to a DIFFERENT HEAD doesn't trip it). Exact port of qq-write's own two checks."""
     qdir = str(store.qdir)
     valid = subprocess.run(["git", "-C", qdir, "cat-file", "-e", f"{base}^{{commit}}"],
-                            capture_output=True)
+                            capture_output=True, umask=STORE_GIT_UMASK)
     if valid.returncode != 0:
         raise WriteError(f"qq-write: --base '{base}' is not a valid commit", 2)
     diff = subprocess.run(["git", "-C", qdir, "diff", "--quiet", base, before, "--", rel],
-                           capture_output=True)
+                           capture_output=True, umask=STORE_GIT_UMASK)
     if diff.returncode != 0:
         raise WriteError(
             f"qq-write: REFUSING — {rel} changed since --base {base} (a concurrent session "
@@ -728,21 +749,36 @@ def _essence_merge(text: str, essence_new: str) -> str:
     return "\n".join(out) + "\n"
 
 
-def _post_write_notes(store: Store, rel: str, new_text: str) -> list[str]:
+def _is_top_level_head(rel: str) -> bool:
+    return "/" not in rel and rel.endswith(".md")
+
+
+def _compact_soft_limits(store: Store) -> tuple[int, int]:
+    """The SOFT compaction thresholds `_post_write_notes` compares against. `_execute_write`
+    reads them BEFORE the write: a value the reader refuses then stops the verb with nothing
+    written, so the operator who fixes it and re-runs does not land the update-line twice. Read
+    after the commit, the refusal ended a verb whose write had already landed, and said so in
+    words that read as "nothing happened".
+    INVARIANTS.md: a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only."""
+    return (store.config.get_int("QQ_COMPACT_SOFT_BYTES"),
+            store.config.get_int("QQ_COMPACT_SOFT_LINES"))
+
+
+def _post_write_notes(store: Store, rel: str, new_text: str,
+                      soft_limits: tuple[int, int]) -> list[str]:
     """Only for a top-level HEAD write (`rel` has no '/' and ends '.md' — a journal snapshot or
     INDEX.md write never triggers this): records the activity-log entry, then the advisory
     compaction nudge if the update-line region has grown past the SOFT threshold. Exact port of
     qq-write's post-commit block, minus the activity-log's own locking (see
-    `_append_activity_log`)."""
-    if "/" in rel or not rel.endswith(".md"):
+    `_append_activity_log`). `soft_limits` is `_compact_soft_limits`, read before the write."""
+    if not _is_top_level_head(rel):
         return []
     topic = rel[:-3]
     _append_activity_log(store, topic)
     head = parse_head(new_text)
     ulb = head.update_line_region_bytes
     ul = count_update_markers(new_text)
-    soft_bytes = store.config.get_int("QQ_COMPACT_SOFT_BYTES")
-    soft_lines = store.config.get_int("QQ_COMPACT_SOFT_LINES")
+    soft_bytes, soft_lines = soft_limits
     if ulb > soft_bytes or ul > soft_lines:
         return [f"qq-write: NOTE – {topic} update-lines now {ulb // 1024}kB / {ul} lines; "
                 f"consider `qq compact` (folds old update-lines to the journal, keeps newest ~5, "
@@ -785,6 +821,7 @@ def _execute_write(store: Store, target: str, content: str, *, msg: Optional[str
         raise WriteError(f"qq-write: refusing to write empty content to {rel}", 2)
     if prepend and not abs_path.is_file():
         raise WriteError(f"qq-write: --prepend-update needs an existing {rel}", 2)
+    _refuse_unreadable(abs_path, "qq-write", topic_hint, 2 if prepend else 1)
     if msg is None:
         msg = f"qq-write(prepend): {rel}" if prepend else f"qq-write: {rel}"
 
@@ -793,6 +830,8 @@ def _execute_write(store: Store, target: str, content: str, *, msg: Optional[str
 
     if not prepend and not replace and abs_path.is_file():
         _shrink_guard(abs_path, content, rel, topic_hint)
+
+    soft_limits = _compact_soft_limits(store) if _is_top_level_head(rel) else (0, 0)
 
     with qq_lock(store):
         if gate_check is not None:
@@ -825,8 +864,7 @@ def _execute_write(store: Store, target: str, content: str, *, msg: Optional[str
 
         _refuse_outside_after_resolving(store, abs_path, rel)
         abs_path.parent.mkdir(parents=True, exist_ok=True)
-        orig_text = (abs_path.read_text(encoding="utf-8", errors="replace")
-                     if abs_path.is_file() else None)
+        orig_text = _read_head_file(abs_path) if abs_path.is_file() else None
         if prepend:
             new_text = _prepend_insert(orig_text, content)
             if essence_text is not None:
@@ -835,7 +873,7 @@ def _execute_write(store: Store, target: str, content: str, *, msg: Optional[str
             new_text = transform(orig_text)
         else:
             new_text = content
-        abs_path.write_text(new_text, encoding="utf-8")
+        storemode.write_text(store, abs_path, new_text)
 
         try:
             committed, note = commit_push(store, msg, [rel])
@@ -846,7 +884,7 @@ def _execute_write(store: Store, target: str, content: str, *, msg: Optional[str
             if orig_text is None:
                 abs_path.unlink(missing_ok=True)
             else:
-                abs_path.write_text(orig_text, encoding="utf-8")
+                storemode.write_text(store, abs_path, orig_text)
             _unstage(store, [rel])
             raise
         after = _rev_parse_head(store.qdir)
@@ -859,7 +897,7 @@ def _execute_write(store: Store, target: str, content: str, *, msg: Optional[str
         if diff:
             out.append(diff.rstrip("\n"))
         out.append(f"qq-write: {rel} committed + mirrored")
-        out.extend(_post_write_notes(store, rel, new_text))
+        out.extend(_post_write_notes(store, rel, new_text, soft_limits))
     else:
         out.append(f"qq-write: {rel} – no change to commit")
     return "\n".join(out) + "\n"
@@ -1056,6 +1094,7 @@ def essence(store: Store, topic: str, text: str, refs: Optional[list[str]] = Non
     f = store.head_path(topic)
     if not f.is_file():
         raise WriteError(f"qq essence: no HEAD '{topic}' (qq new {topic} first)", 1)
+    _refuse_unreadable(f, "qq essence", topic, 1)
     text = _neutralize_caller_update_lines(canonical_newlines(text))
     # AUTHORING GATE: after the missing-HEAD refusal; the essence text (even an empty one —
     # legacy would happily write '> essence: ') is queued rather than landed.
@@ -1069,13 +1108,13 @@ def essence(store: Store, topic: str, text: str, refs: Optional[list[str]] = Non
         # Same absorb rule as the engine (see _absorb_out_of_band): the merge below is computed
         # from the live bytes, so without this a hand edit rode the essence commit.
         _absorb_out_of_band(store, f"{topic}.md")
-        old_text = f.read_text(encoding="utf-8", errors="replace")
+        old_text = _read_head_file(f)
         new_text = _essence_merge(old_text, text)
-        f.write_text(new_text, encoding="utf-8")
+        storemode.write_text(store, f, new_text)
         try:
             _, note = commit_push(store, f"qq essence: {topic}", [f"{topic}.md"])
         except WriteError:
-            f.write_text(old_text, encoding="utf-8")   # review engine-003: disk matches HEAD
+            storemode.write_text(store, f, old_text)   # review engine-003: disk matches HEAD
             _unstage(store, [f"{topic}.md"])
             raise
     # B1: the new essence text's own claims. line_ts stays bind-time (amendment i does not
@@ -1098,6 +1137,7 @@ def finalize(store: Store, topic: str) -> str:
     f = store.head_path(topic)
     if not f.is_file():
         raise WriteError(f"no HEAD for '{topic}' to finalize (write {f} first)", 1)
+    _refuse_unreadable(f, "qq finalize", topic, 1)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     with qq_lock(store):
         if not f.is_file():   # re-check under the lock (review lock-3): concurrent delete
@@ -1112,7 +1152,7 @@ def finalize(store: Store, topic: str) -> str:
         jdir.mkdir(parents=True, exist_ok=True)   # rejects a traversal topic via the snapshot source)
         snap = _fresh_snapshot_path(jdir, ts)
         try:
-            shutil.copy(f, snap)   # plain `cp`, not `cp -p`/copy2 — matches bash (no mtime carry)
+            storemode.copy_file(store, f, snap)   # no mtime carry; the mode is the store's rule, not f's
         except OSError as e:
             snap.unlink(missing_ok=True)   # don't leave a partial snapshot behind
             raise WriteError(
@@ -1180,6 +1220,7 @@ def delete(store: Store, topic: str) -> str:
     f = store.head_path(topic)
     if not f.is_file():
         raise WriteError(f"qq delete: no HEAD '{topic}'", 1)
+    _refuse_unreadable(f, "qq delete", topic, 1)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     with qq_lock(store):
         if not f.is_file():   # re-check under the lock (review lock-3): concurrent delete won
@@ -1195,7 +1236,7 @@ def delete(store: Store, topic: str) -> str:
         jdir.mkdir(parents=True, exist_ok=True)
         snap = _fresh_snapshot_path(jdir, ts)
         try:
-            shutil.copy(f, snap)   # plain `cp` — matches bash (no mtime carry)
+            storemode.copy_file(store, f, snap)   # no mtime carry; the mode is the store's rule
         except OSError as e:
             snap.unlink(missing_ok=True)   # don't leave a partial snapshot behind
             raise WriteError(
@@ -1210,7 +1251,7 @@ def delete(store: Store, topic: str) -> str:
         except WriteError:
             # Roll back (review engine-003): restore the live HEAD from the snapshot we just
             # took, so a failed commit doesn't leave the store half-deleted on disk.
-            shutil.copy(snap, f)
+            storemode.copy_file(store, snap, f)
             snap.unlink(missing_ok=True)
             _write_index_file(store)
             _unstage(store, [f"journal/{topic}/{snap.name}", f"{topic}.md", "INDEX.md"])
@@ -1279,7 +1320,10 @@ def compact(store: Store, topic: str, keep_n: int = 5) -> str:
     f = store.head_path(topic)
     if not f.is_file():
         raise WriteError(f"qq compact: no HEAD '{topic}'", 1)
-    ul = count_update_markers(store.read_head(topic))
+    try:
+        ul = count_update_markers(store.read_head(topic))
+    except HeadUnreadable:
+        raise WriteError(f"qq compact: HEAD '{topic}' exists but is not readable by this user", 1)
     if ul <= keep_n:
         return f"qq compact: {topic} has {ul} update-line(s) (<= {keep_n}) – nothing to trim\n"
     finalize(store, topic)   # output discarded — matches `"$0" finalize "$t" >/dev/null`
@@ -1321,7 +1365,7 @@ def index_autofix_finding(store: Store, wait: Optional[float] = None) -> Optiona
             # commits files without changing their bytes, so `fresh` (computed above from
             # those same bytes) is still the right content to write.
             _absorb_all_heads_out_of_band(store)
-            store.index_path.write_text(fresh, encoding="utf-8")
+            storemode.write_text(store, store.index_path, fresh)
             commit_push(store, "qq check: reindex stale INDEX", ["INDEX.md"])
         return Finding(cls="T1 fix", fields={})
     except LockTimeout:

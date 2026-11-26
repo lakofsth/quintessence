@@ -16,8 +16,11 @@ returns on 3.14, whose io.DEFAULT_BUFFER_SIZE is 128 KiB where 3.13's is 8 KiB. 
 run() therefore flushes stdout itself, inside its own handler, on every way `main` can end — a
 return, a `sys.exit`, or any other exception — and on BrokenPipeError points fd 1 at /dev/null
 (so the shutdown flush has somewhere harmless to write what is still buffered) and exits 141.
-An exception other than BrokenPipeError is re-raised unchanged after the flush, so an entry
-point's own handlers and its traceback behave as before.
+A ConfigError — a configured value a reader refuses — ends the entry point with one stderr line
+naming the key, value, layer and reason, and exit 3 (config.CONFIG_REFUSED_EXIT), never a
+traceback: this is the one handler every entry point passes through, so no verb can miss it.
+Any other exception is re-raised unchanged after the flush, so an entry point's own handlers and
+its traceback behave as before.
 
 INVARIANTS.md: `a-reader-that-closes-early-ends-every-entry-point-with-141-and-no-message`.
 """
@@ -43,6 +46,15 @@ def run(main, *args, **kwargs):
             code = main(*args, **kwargs)
         except SystemExit as e:
             code = e.code
+        except Exception as e:
+            # INVARIANTS.md a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only.
+            # Looked up, not imported: a face that never loads the config module (some faces
+            # import nothing else of the package) cannot have raised its ConfigError.
+            cfg = sys.modules.get(__name__.rpartition(".")[0] + ".config")
+            if cfg is None or not isinstance(e, cfg.ConfigError):
+                raise
+            print(cfg.refusal_line(os.path.basename(sys.argv[0] or "qq"), e), file=sys.stderr)
+            code = cfg.CONFIG_REFUSED_EXIT
         finally:
             # On a return, a sys.exit and an exception alike. If main raised and this flush
             # raises BrokenPipeError, that replaces main's exception: the reader is gone, so

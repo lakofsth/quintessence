@@ -17,6 +17,8 @@ qd="${QUINTESSENCE_DIR:-$HOME/quintessence}"
 find -H "$qd" -maxdepth 1 -name '.rewake-*'  -mtime +1 -delete 2>/dev/null   # tidy old sentinels
 find -H "$qd" -maxdepth 1 -name '.checked-*' -mtime +1 -delete 2>/dev/null
 sid=$(jq -r '.session_id // "nosession"' 2>/dev/null) || sid="nosession"
+failed=(); ran=""; checked=""
+_last_line() { local l; l="$(printf '%s\n' "$1" | grep -v '^[[:space:]]*$' | tail -n 1)"; printf '%s' "${l:-no message}"; }
 
 # 1) silent autosnapshot of any unfinalized HEAD (once/session, only if something is actually stale)
 rsentinel="$qd/.rewake-$sid"
@@ -31,14 +33,50 @@ if [ ! -f "$rsentinel" ]; then
   done
   if [ "${#stale[@]}" -gt 0 ]; then
     touch "$rsentinel"
-    for b in "${stale[@]}"; do QQ_LOCK_WAIT=5 "$ENGINE/qq" finalize "$b" >/dev/null 2>&1; done
+    for b in "${stale[@]}"; do
+      ferr="$(QQ_LOCK_WAIT=5 "$ENGINE/qq" finalize "$b" 2>&1 >/dev/null)"; frc=$?
+      # 3 = a config value the reader refuses (config.CONFIG_REFUSED_EXIT): not a per-HEAD
+      # hiccup but a broken install, so it is recorded with the check's own failure below.
+      [ "$frc" -eq 3 ] && failed+=("[T1 check-failed] the session-end snapshot of '$b' could not run: $(_last_line "$ferr")")
+    done
+    ran=1
   fi
 fi
 
 # 2) Tier-1 consistency check → write findings to the queue for next SessionStart (once/session)
+# A check that could not run is NOT a clean one. Its status is read: on failure the last line of
+# its stderr (a refused config value names the key there, as one line) goes to this hook's stderr
+# and into a CHECKRUN section of pending-findings.md, so the next SessionStart digest says the
+# queue is stale and why, instead of an empty queue reading as healthy. The next check that runs
+# clears the section. stdout (the summary) stays discarded: silence on success is the contract.
+# INVARIANTS.md: a-typed-integer-read-from-configuration-is-ascii-decimal-digits-only.
 csentinel="$qd/.checked-$sid"
 if [ ! -f "$csentinel" ]; then
   touch "$csentinel"
-  QQ_LOCK_WAIT=5 "$ENGINE/qq" check --write >/dev/null 2>&1 || true
+  cerr="$(QQ_LOCK_WAIT=5 "$ENGINE/qq" check --write 2>&1 >/dev/null)"; crc=$?
+  if [ "$crc" -ne 0 ]; then
+    failed+=("[T1 check-failed] qq check --write could not run at session end (exit $crc), so the other findings are from an earlier run: $(_last_line "$cerr")")
+  fi
+  ran=1; checked=1
+fi
+
+# The CHECKRUN section is this hook's own. It is REWRITTEN only by a Stop that ran the check
+# (job 2), so a fixed cause clears it at the next session end and an unfixed one re-presents
+# (findings.sh's auto-resolve). A Stop that only snapshotted (job 1) has not re-checked anything:
+# it adds its own failure lines to the section and clears nothing, or a check that failed earlier
+# in this session would read as healthy at the next SessionStart while `qq check` still fails.
+if [ -n "$ran" ]; then
+  . "$ENGINE/findings.sh"
+  for l in "${failed[@]}"; do printf 'finalize-check: %s\n' "$l" >&2; done
+  if [ -n "$checked" ]; then
+    if [ "${#failed[@]}" -gt 0 ]; then
+      printf '%s\n' "${failed[@]}" | QQ_LOCK_WAIT=5 findings_set_section CHECKRUN
+    elif [ -n "$(findings_get_section CHECKRUN)" ]; then
+      QQ_LOCK_WAIT=5 findings_set_section CHECKRUN < /dev/null
+    fi
+  elif [ "${#failed[@]}" -gt 0 ]; then
+    { findings_get_section CHECKRUN; printf '%s\n' "${failed[@]}"; } | awk 'NF && !seen[$0]++' \
+      | QQ_LOCK_WAIT=5 findings_set_section CHECKRUN
+  fi
 fi
 exit 0

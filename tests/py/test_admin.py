@@ -23,6 +23,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from quintessence import admin
 from quintessence.config import Config
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -86,9 +88,9 @@ class TestDoctorGitIdentity(unittest.TestCase):
             with scratch_git_identity_env(scratch_home, configured=False):
                 rc, text = admin.doctor(config, REPO_ROOT)
         self.assertEqual(rc, 0, text)   # required deps are present on this host; see module note
-        self.assertIn("git author identity not configured", text)
-        self.assertIn('git config --global user.name  "Your Name"', text)
-        self.assertIn("git config --global user.email you@example.com", text)
+        self.assertIn("git author identity not configured", unrooted(text))
+        self.assertIn('git config --global user.name  "Your Name"', unrooted(text))
+        self.assertIn("git config --global user.email you@example.com", unrooted(text))
 
     def test_configured_identity_no_warning(self):
         with tempfile.TemporaryDirectory() as base:
@@ -128,7 +130,7 @@ class TestDoctorGitIdentity(unittest.TestCase):
                                 "other-repo@example.invalid"], check=True)
                 rc, text = admin.doctor(config, REPO_ROOT)
         self.assertEqual(rc, 0, text)
-        self.assertIn("git author identity not configured", text)
+        self.assertIn("git author identity not configured", unrooted(text))
 
     def test_missing_git_binary_does_not_crash_doctor(self):
         # git itself missing is already flagged as a ✗ required dep elsewhere in doctor's
@@ -148,7 +150,56 @@ class TestDoctorGitIdentity(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"PATH": fake_bin}):
                     rc, text = admin.doctor(config, REPO_ROOT)
         self.assertEqual(rc, 1)   # git itself is the missing required dep here
-        self.assertIn("git MISSING", text)
+        self.assertIn("git MISSING", unrooted(text))
+
+
+class TestDoctorNamesUnmatchedAskEntries(unittest.TestCase):
+    """tests/INVARIANTS.md a-url-keyed-ask-entry-names-an-endpoint-ask-will-call."""
+
+    def _doctor(self, **over):
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        over.setdefault("QQ_ASK_ENDPOINTS", "http://127.0.0.1:8090")
+        with scratch_git_identity_env(base, configured=True):
+            return unrooted(admin.doctor(make_config(base, **over), REPO_ROOT)[1])
+
+    def test_trailing_slash_slot_is_named_with_its_endpoint(self):
+        for key in ("QQ_ASK_SLOTS", "QQ_ASK_BUDGETS"):
+            with self.subTest(key=key):
+                text = self._doctor(**{key: "http://127.0.0.1:8090/=1"})
+                line = [l for l in text.splitlines() if key in l and "8090/=1" in l]
+                self.assertEqual(len(line), 1, text)
+                self.assertIn("did you mean 'http://127.0.0.1:8090'", line[0])
+
+    def test_localhost_is_read_as_the_loopback_endpoint(self):
+        text = self._doctor(QQ_ASK_SLOTS="http://localhost:8090=2")
+        self.assertIn("did you mean 'http://127.0.0.1:8090'", text)
+
+    def test_unrelated_url_is_named_without_a_guess(self):
+        text = self._doctor(QQ_ASK_SLOTS="http://other:1=2")
+        self.assertIn("QQ_ASK_SLOTS entry 'http://other:1=2'", text)
+        self.assertNotIn("did you mean", text)
+
+    def test_unbalanced_ipv6_bracket_is_reported_not_raised(self):
+        text = self._doctor(QQ_ASK_SLOTS="http://[::1]:8090/=1,http://[::1=0",
+                            QQ_ASK_BUDGETS="http://[::1=1")
+        self.assertIn("QQ_ASK_BUDGETS entry 'http://[::1=1'", text)
+        self.assertIn("Result:", text)
+        text = self._doctor(QQ_ASK_ENDPOINTS="http://[::1", QQ_ASK_SLOTS="http://x=1")
+        self.assertIn("QQ_ASK_SLOTS entry 'http://x=1'", text)
+
+    def test_slash_entry_beside_an_exact_entry_does_not_claim_unpinned(self):
+        text = self._doctor(QQ_ASK_SLOTS="http://127.0.0.1:8090/=1,http://127.0.0.1:8090=2")
+        line = [l for l in text.splitlines() if "8090/=1" in l]
+        self.assertEqual(len(line), 1, text)
+        self.assertNotIn("unpinned", line[0])
+        self.assertNotIn("did you mean", line[0])
+        self.assertIn("pinned by its own exact entry", line[0])
+
+    def test_exact_entries_and_malformed_entries_are_silent(self):
+        text = self._doctor(QQ_ASK_SLOTS="http://127.0.0.1:8090=1,junk",
+                            QQ_ASK_BUDGETS="http://127.0.0.1:8090=5000")
+        self.assertNotIn("names no endpoint", text)
 
 
 if __name__ == "__main__":
@@ -177,8 +228,8 @@ class ConfigGetEffectiveValue20260729(unittest.TestCase):
         rc, out, err = admin.config_cmd(self.config, ["get", "QQ_REDACT_FILE"])
         self.assertEqual(rc, 1)          # unchanged: the FILE does not set it
         self.assertEqual(out, "")        # unchanged: scripts read stdout
-        self.assertIn("IS in effect", err)
-        self.assertIn("built-in default", err)
+        self.assertIn("IS in effect", unrooted(err))
+        self.assertIn("built-in default", unrooted(err))
         self.assertIn(self.tmp.name, err)   # and names the value it resolves to
 
     def test_unregistered_key_says_so(self):

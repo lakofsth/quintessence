@@ -55,10 +55,10 @@ from typing import Optional
 
 from .atomicio import atomic_write_text
 from .config import Config
-from .findings import Finding, FindingsFile
+from .findings import Finding, FindingsFile, parse_line
 from .heads import count_update_markers, head_meta, parse as parse_head, update_lines
 from .slugs import SlugResolver, normalize
-from .store import Store, _locale_sort_key, state_lock
+from .store import HeadUnreadable, Store, _locale_sort_key, state_lock
 
 # run_check's own "syntax / doc example" stoplist — tokens that appear in prose ABOUT the
 # [[link]] syntax itself, not as real references. Literal port of run_check's STOP string.
@@ -71,7 +71,7 @@ _QUOTED_PHRASE_RE = re.compile(r"'([^']{16,})'")
 
 
 # ---- shared "fresh index text" (also used by qq menu's staleness comparison + qq reindex) ---
-def compute_index_text(store: Store) -> str:
+def compute_index_text(store: Store, *, skip_unreadable: bool = False) -> str:
     """The canonical INDEX.md content for the store's CURRENT HEADs — exact port of qq-legacy's
     `reindex_to`. Shared by quintessence.cli.render_menu (serves INDEX.md's cached content but
     regenerates it if missing) and this module's `index_staleness_finding` (the [T1 index]/
@@ -84,7 +84,12 @@ def compute_index_text(store: Store) -> str:
         f"{'-' * 26}-+-{'-' * 20}-+-------",
     ]
     for slug in store.list_head_slugs():
-        text = store.read_head(slug)
+        try:
+            text = store.read_head(slug)
+        except HeadUnreadable:
+            if skip_unreadable:
+                continue
+            raise   # a WRITER must never persist an index missing rows this user cannot read
         updated, essence = head_meta(text)
         lines.append(f"{slug:<26} | {updated:<20} | {essence}")
     return "\n".join(lines) + "\n"
@@ -220,7 +225,10 @@ class Checks:
     def head_meta_findings(self) -> list[Finding]:
         out: list[Finding] = []
         for slug in self.store.list_head_slugs():
-            text = self.store.read_head(slug)
+            try:
+                text = self.store.read_head(slug)
+            except HeadUnreadable:
+                continue   # not ours to judge: no finding rather than a false one
             updated, essence = head_meta(text)
             if not updated:
                 out.append(Finding(cls="T1 head", fields={"kind": "missing-updated", "head": slug}))
@@ -256,7 +264,10 @@ class Checks:
         body_hard_bytes = self.config.get_int("QQ_BODY_HARD_BYTES")
         for slug in self.store.list_head_slugs():
             path = self.store.head_path(slug)
-            text = self.store.read_head(slug)
+            try:
+                text = self.store.read_head(slug)
+            except HeadUnreadable:
+                continue
             sz = os.path.getsize(path)
             ul = count_update_markers(text)
             ulb = parse_head(text).update_line_region_bytes
@@ -275,7 +286,10 @@ class Checks:
             return []
         out: list[Finding] = []
         for slug in self.store.list_head_slugs():
-            text = self.store.read_head(slug)
+            try:
+                text = self.store.read_head(slug)
+            except HeadUnreadable:
+                continue
             _, essence = head_meta(text)
             if not essence:
                 continue
@@ -300,14 +314,32 @@ class Checks:
         """Flag-only in this port — see the module docstring for why the git-tree
         reindex-and-commit auto-fix (legacy `qq check --write`'s ONE sanctioned auto-fix) is
         NOT performed here (P5 boundary, flagged for review)."""
-        fresh = compute_index_text(self.store)
         try:
             current = self.store.read_index()
         except OSError:
             current = None
+        if current is None:
+            # An absent INDEX.md is a finding whatever this user can read: it needs no row to be
+            # judged (review 20261118T152447Z-35e987a4: an unreadable HEAD hid it).
+            return [Finding(cls="T1 index", fields={"kind": "stale"})]
+        try:
+            fresh = compute_index_text(self.store)
+        except HeadUnreadable:
+            return []   # cannot judge staleness of rows this user cannot read: no false finding
         if current != fresh:
             return [Finding(cls="T1 index", fields={"kind": "stale"})]
         return []
+
+    def unreadable_heads(self) -> list[str]:
+        """The HEADs this user cannot read, which every check above skips. `qq check` says so
+        for each, so a clean result is never read as covering them."""
+        out = []
+        for slug in self.store.list_head_slugs():
+            try:
+                self.store.read_head(slug)
+            except HeadUnreadable:
+                out.append(slug)
+        return out
 
     # ---- run_check's own emission order -----------------------------------------------------
     def tier1_findings(self) -> list[Finding]:
@@ -330,8 +362,17 @@ class Checks:
 
 
 # ---- state-dir persistence (`qq check --write`) ------------------------------------------
+def _names_withheld(line: str, withheld) -> bool:
+    """Whether a persisted finding line is about a HEAD in `withheld`: its parsed `head` field
+    when the class has one, else the slug standing as a whole word in the line."""
+    head = parse_line(line).fields.get("head")
+    if head is not None:
+        return head in withheld
+    return any(re.search(r"(?<![\w.-])" + re.escape(s) + r"(?![\w.-])", line) for s in withheld)
+
+
 def persist_findings(store: Store, tier1_lines: list[str],
-                      xref_lines: Optional[list[str]] = None) -> None:
+                      xref_lines: Optional[list[str]] = None, withheld=()) -> None:
     """Write `qq check --write`'s findings to the state-dir pending-findings.md queue, under
     the DEDICATED state-dir lock (`quintessence.store.state_lock`). TIER1 is always
     full-replaced (T1 + config-drift, matching qq-legacy's `check --write` merging
@@ -347,7 +388,18 @@ def persist_findings(store: Store, tier1_lines: list[str],
                 ff = FindingsFile.parse(fh.read())
         except OSError:
             ff = FindingsFile()
-        ff.set_section("TIER1", tier1_lines)
+        # A HEAD this user cannot read was not judged this run, so a finding already recorded
+        # about it is kept rather than replaced by silence (review 20261118T152447Z-35e987a4:
+        # `--write` wiped one). Kept lines follow this run's own, each once.
+        def merged(tag, new):
+            kept = [ln for ln in ff.sections.get(tag, [])
+                    if withheld and ln not in new and _names_withheld(ln, withheld)]
+            return list(new) + kept
+        ff.set_section("TIER1", merged("TIER1", tier1_lines))
         if xref_lines is not None:
-            ff.set_section("XREF", xref_lines)
+            ff.set_section("XREF", merged("XREF", xref_lines))
+        # finalize-check.sh's CHECKRUN section records that a check could not run. This run
+        # reached its write, so any such line is stale whoever fixed the cause and ran it.
+        if ff.sections.get("CHECKRUN"):
+            ff.set_section("CHECKRUN", [])
         atomic_write_text(path, ff.serialize())

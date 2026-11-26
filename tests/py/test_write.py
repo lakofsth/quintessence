@@ -35,6 +35,8 @@ from quintessence.config import Config
 from quintessence.findings import Finding
 from quintessence.heads import UpdateItem, count_update_markers, parse as parse_head
 from quintessence.store import LockTimeout, Store
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 # Read at IMPORT, before any test's setUp or addCleanup can touch the process environment.
@@ -781,7 +783,7 @@ class JournalSnapshotIOFailure20260729(unittest.TestCase):
         jdir = self._readonly_journal_dir("alpha")
         with self.assertRaises(w.WriteError) as cm:
             w.finalize(self.store, "alpha")
-        self.assertIn("journal snapshot", str(cm.exception))
+        self.assertIn("journal snapshot", unrooted(str(cm.exception)))
         self.assertEqual(list(jdir.iterdir()), [])   # no partial snapshot left behind
         self.assertNotIn("qq finalize: alpha", git_log(self.store))   # nothing committed
 
@@ -793,7 +795,7 @@ class JournalSnapshotIOFailure20260729(unittest.TestCase):
         jdir = self._readonly_journal_dir("beta")
         with self.assertRaises(w.WriteError) as cm:
             w.compact(self.store, "beta", 3)
-        self.assertIn("journal snapshot", str(cm.exception))
+        self.assertIn("journal snapshot", unrooted(str(cm.exception)))
         self.assertEqual(list(jdir.iterdir()), [])
 
     def test_delete_read_only_journal_dir_raises_clean_write_error_and_leaves_head_intact(self):
@@ -801,7 +803,7 @@ class JournalSnapshotIOFailure20260729(unittest.TestCase):
         jdir = self._readonly_journal_dir("gamma")
         with self.assertRaises(w.WriteError) as cm:
             w.delete(self.store, "gamma")
-        self.assertIn("journal snapshot", str(cm.exception))
+        self.assertIn("journal snapshot", unrooted(str(cm.exception)))
         self.assertEqual(list(jdir.iterdir()), [])          # no partial snapshot left behind
         self.assertTrue(self.store.head_path("gamma").is_file())   # never unlinked
         self.assertNotIn("qq delete: gamma", git_log(self.store))   # nothing committed

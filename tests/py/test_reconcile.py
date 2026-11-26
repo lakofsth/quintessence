@@ -18,6 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from quintessence.config import Config
 from quintessence import reconcile as reconcilemod
 from quintessence.reconcile import Reconcile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 def make_reconcile(base: str, **overrides) -> Reconcile:
@@ -149,10 +151,10 @@ class TestSnapshotWriteIsBestEffortButNotSilent(unittest.TestCase):
                 rec._save_snapshot({"k": "v"})
             self.assertFalse(os.path.exists(path))
             line = err.getvalue()
-            self.assertIn("reconcile snapshot", line,
+            self.assertIn("reconcile snapshot", unrooted(line),
                           f"the refusal must reach the operator: {line!r}")
             for number in ("17", str(edge + 1), str(limit), str(edge)):
-                self.assertIn(number, line,
+                self.assertIn(number, unrooted(line),
                               f"and carry the arithmetic — {number} missing from {line!r}")
 
     def test_a_transient_snapshot_failure_keeps_its_silence(self):

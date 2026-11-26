@@ -141,6 +141,8 @@ def _sanitize_for_remote(result: dict) -> dict:
     # remote reader loses nothing it is entitled to: the audit line for this call records the
     # raw endpoint server-side, which is where that question is answered for this face.
     result["endpoint"] = None
+    # The rungs the ladder stepped past are internal addresses and exception classes too.
+    result.pop("rung_failures", None)
     if "sources" in result:
         result["sources"] = [dict(s) for s in result["sources"]]
         for s in result["sources"]:

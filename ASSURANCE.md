@@ -7,18 +7,17 @@ clone, without taking the author's word for it.
 ## Standing gates
 
 Every gate below runs in CI on each push and pull request (`.github/workflows/ci.yml`), and you
-can run each one yourself on a fresh clone. The two counts in the table are not maintained by
-hand: `tests/py/test_assurance_counts.py` re-derives them (pytest's own collection, and the
-`tests/test-*.sh` glob that `tests/run.sh` iterates) and fails if this document has drifted from
-them. The same file derives the atomic-write call-site count quoted under *Known limitations*,
+can run each one yourself on a fresh clone. The table states no test or suite counts (the maintainer's ruling,
+22 Nov 2026): run the gates to see them. `tests/py/test_assurance_counts.py` derives the
+atomic-write call-site count quoted under *Known limitations*,
 by parsing the package, and checks it against every document that states it — that number was
 hand-written until a commit added a site and left two documents saying the old one.
 `CONFIG.md` is pinned to the config registry the same way.
 
 | Gate | Command | What it covers |
 |---|---|---|
-| Shell suites | `bash tests/run.sh` | 31 end-to-end suites against a throwaway store: the write path, locking, multi-store composition, recall, the consistency checks, redaction, the frozen output surfaces |
-| Python tests | `python3 -m pytest tests/py -q` | 1287 tests over the engine modules. A few skip rather than run, and how many depends on the host: store-dependent ones (whether there is a real store to compare against), the count gate itself when `pytest` is not installed, collation-dependent ones when the `en_US.UTF-8` locale is missing, and the one unit-driver test that asks the host's real systemd when no user manager answers `systemctl --user` — which includes any unattended run started as a system unit, since such a unit supplies no session bus (see `tests/INVARIANTS.md`, `a-test-that-needs-a-user-bus-skips-and-says-so`). Measured on the author's host with a real store and a full locale: two skips with a user manager answering, three with `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` stripped — the third is that guard, and at the revision before it (`ed478f5`) the same stripped run ERRORED instead of skipping, which is the whole row. the older "six on a stripped host with neither" figure predates that last class and was NOT re-derived here, so read it as six-plus-whatever-that-host-lacks. No total is quoted deliberately: the count gate below pins the collected total and the suite count, not the skips, so a number written here would be the one claim on this page nothing checks. Includes a generated-docs parity test: `CONFIG.md` must be byte-identical to a fresh render of the config registry, so a documented setting cannot drift from the code |
+| Shell suites | `bash tests/run.sh` | End-to-end suites against a throwaway store: the write path, locking, multi-store composition, recall, the consistency checks, redaction, the frozen output surfaces |
+| Python tests | `python3 -m pytest tests/py -q` | Tests over the engine modules. A few skip rather than run, and how many depends on the host: store-dependent ones (whether there is a real store to compare against), collation-dependent ones when the `en_US.UTF-8` locale is missing, and the one unit-driver test that asks the host's real systemd when no user manager answers `systemctl --user` — which includes any unattended run started as a system unit, since such a unit supplies no session bus (see `tests/INVARIANTS.md`, `a-test-that-needs-a-user-bus-skips-and-says-so`). Measured on the author's host with a real store and a full locale: two skips with a user manager answering, three with `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` stripped — the third is that guard, and at the revision before it (`ed478f5`) the same stripped run ERRORED instead of skipping, which is the whole row. the older "six on a stripped host with neither" figure predates that last class and was NOT re-derived here, so read it as six-plus-whatever-that-host-lacks. No total or skip count is quoted: a figure here would be a claim a reader cannot check without re-deriving it. Includes a generated-docs parity test: `CONFIG.md` must be byte-identical to a fresh render of the config registry, so a documented setting cannot drift from the code |
 | Plugin manifest | `claude plugin validate . --strict` | The plugin and marketplace manifests are well-formed and complete |
 
 A cold-install job also runs the whole thing the way a stranger would: fresh `$HOME`,
@@ -48,7 +47,7 @@ next check; a queued write does not. It is not in git, it is not in the store, a
 or backs it up, so an edit to that file loses it silently. Ratify or discard proposals rather than
 letting them sit, and if you rely on the gate, back up the state directory alongside the store.
 
-**Some writes are atomic, and none are crash-durable.** The fourteen replace-the-whole-file writes
+**Some writes are atomic, and none are crash-durable.** The thirteen replace-the-whole-file writes
 in the Python engine go through `quintessence/atomicio.py`, which writes a sibling temp and
 `os.replace`s it into position, so a concurrent reader of one of those sees either the whole old
 file or the whole new one.
@@ -97,16 +96,18 @@ The targets whose names you choose are the five settings that name a file outrig
 `QQ_CONFIG`, `QQ_RECONCILE_SNAPSHOT`, `QQ_XREF_CONTENT` and `QQ_XREF_WAVEOFFS`. Every other target
 is a fixed short basename in a directory you configure, and a directory name runs against
 `PATH_MAX` rather than this budget. `QQ_CACHE` is the one to watch, because the file actually
-written is not the name you set. Identity-scoping inserts `.<identity>` before the
-extension, and the orphan-ages sidecar appends `.orphan-ages.json` to that, so the longest name qq
-derives from `QQ_CACHE` runs **58 bytes** longer than the one you configure when that name has an
-extension, and **63 bytes** longer when it does not: identity-scoping has to insert before
-something, so where there is no extension it supplies `.json` (`search.py`'s `ext = ext or
-".json"`) and you carry those five bytes whether you asked for them or not. Measured with the
-default embed model: 41 bytes for the identity, 17 for the sidecar, and 5 more for the extension
-it supplies; the identity carries the model name, so a longer model name costs more. Budget for
-that, not for the 238: with this model the last configured cache basename that works is **180
-bytes** with an extension and **175 bytes** without one, and one byte more fails on the sidecar
+written is not the name you set. The vector store is `<stem>.<identity>.vec`: identity-scoping
+inserts `.<identity>` after the stem, `.vec` takes the place of whatever extension you configured,
+and the orphan-ages sidecar appends `.orphan-ages.json` to that, so the longest name qq derives
+from `QQ_CACHE` runs **57 bytes** longer than the one you configure when that name has an
+extension, and **62 bytes** longer when it does not: `.vec` is always added, and a configured
+`.json` is the five bytes it replaces, where an extensionless name gives it nothing to replace.
+Measured with the default embed model and a configured `.json`: 40 bytes for the identity, 17 for
+the sidecar, and 5 more for the extension an extensionless name does not give back (the 40 is the
+41 of `.<identity>` with `.vec` one byte shorter than the `.json` it replaces); the identity
+carries the model name, so a longer model name costs more. Budget for that, not for the 238: with
+this model the last configured cache basename that works is **181 bytes** with an extension and
+**176 bytes** without one, and one byte more fails on the sidecar
 write. Until 2026-08-04 this paragraph gave only the 58 and the 180, so an extensionless 180 read
 as one byte inside the limit and lost its sidecar anyway. It loses it loudly — that write goes
 through `best_effort_write`, so every build prints the refusal with the arithmetic in it, and what

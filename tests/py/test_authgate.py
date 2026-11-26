@@ -24,6 +24,8 @@ from quintessence import write as w
 from quintessence.config import Config
 from quintessence.findings import FindingsFile, parse_line
 from quintessence.store import Store
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 ENGINE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -330,8 +332,8 @@ class TestQueueProposal(unittest.TestCase):
                 fh.write(ff.serialize())
             n1 = authgate.queue_proposal(store, "update", "sec-a", "first\n", SONNET)
             n2 = authgate.queue_proposal(store, "rewrite", "sec-a", "# whole\n\nfile\n", "unknown")
-            self.assertNotIn("\n", n1)   # the stderr notice is ONE line
-            self.assertNotIn("\n", n2)
+            self.assertNotIn("\n", unrooted(n1))   # the stderr notice is ONE line
+            self.assertNotIn("\n", unrooted(n2))
             with open(path) as fh:
                 parsed = FindingsFile.parse(fh.read())
             self.assertEqual(len(parsed.get_section(authgate.SECTION)), 2)   # append, not replace

@@ -856,29 +856,66 @@ fi
 # idle-autosave.sh only works as an async asyncRewake hook whose timeout exceeds its quiet delay; a
 # bare {type, command} entry would block every Stop for up to 50 minutes. Fresh wiring must carry
 # the fields, a second run must change nothing, and a hand-written entry lacking them must be
-# repaired key-by-key without losing a sibling key the operator added.
-mkdir -p "$TMP/idle/.claude"
-echo '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bash /old/idle-autosave.sh", "statusMessage": "mine"}]}]}}' > "$TMP/idle/.claude/settings.json"
-_iout1="$(timeout 120 "${_ISOLATED_ENV[@]}" HERE="$ENGINE" CLAUDE_SETTINGS="$TMP/idle/.claude/settings.json" \
-           bash "$ENGINE/setup.sh" --wire-claude --no-self-check 2>&1)"
-_iout2="$(timeout 120 "${_ISOLATED_ENV[@]}" HERE="$ENGINE" CLAUDE_SETTINGS="$TMP/idle/.claude/settings.json" \
-           bash "$ENGINE/setup.sh" --wire-claude --no-self-check 2>&1)"
-if python3 - "$TMP/idle/.claude/settings.json" "$ENGINE" <<'PY'
+# repaired key-by-key without losing a sibling key the operator added. Every run here has its own
+# scratch HOME and config file, so neither the real settings nor the real config reach it.
+# The TIMEOUT follows the configured DELAY/POLL (idle-autosave series part 2; INVARIANTS.md
+# every-idle-autosave-setting-fires-as-configured-or-is-refused-where-the-operator-sees-it): the
+# hook's --required-timeout, raised to when lower, kept when higher, carried as `--timeout N` on
+# the command, and a setting the hook refuses is said in setup's own output.
+idle_setup() { # NAME CONFIG_LINE SETTINGS_JSON — wire twice into a scratch HOME; outputs in $_iout1/$_iout2
+  local d="$TMP/idle-$1"; mkdir -p "$d/home/.claude"
+  printf '%s\n' "$2" > "$d/config"; [ -n "$3" ] && printf '%s\n' "$3" > "$d/home/.claude/settings.json"
+  _isettings="$d/home/.claude/settings.json"
+  _iout1="$(timeout 120 env -i PATH="$PATH" HOME="$d/home" QQ_CONFIG="$d/config" GIT_AUTHOR_NAME=qq-tests \
+             GIT_AUTHOR_EMAIL=qq-tests@localhost GIT_COMMITTER_NAME=qq-tests GIT_COMMITTER_EMAIL=qq-tests@localhost \
+             HERE="$ENGINE" bash "$ENGINE/setup.sh" --wire-claude --no-self-check 2>&1)"
+  _iout2="$(timeout 120 env -i PATH="$PATH" HOME="$d/home" QQ_CONFIG="$d/config" GIT_AUTHOR_NAME=qq-tests \
+             GIT_AUTHOR_EMAIL=qq-tests@localhost GIT_COMMITTER_NAME=qq-tests GIT_COMMITTER_EMAIL=qq-tests@localhost \
+             HERE="$ENGINE" bash "$ENGINE/setup.sh" --wire-claude --no-self-check 2>&1)"
+}
+idle_entry_is() { # TIMEOUT [extra python assertion] — the one idle entry carries TIMEOUT in both places
+  python3 - "$_isettings" "$ENGINE" "$1" "${2:-True}" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
 hs = [h for g in s["hooks"]["Stop"] for h in g["hooks"] if "idle-autosave.sh" in h["command"]]
 assert len(hs) == 1, hs
-h = hs[0]
-assert h["command"] == "bash " + sys.argv[2] + "/idle-autosave.sh", h["command"]
-assert h["async"] is True and h["asyncRewake"] is True and h["timeout"] == 3600, h
-assert h["rewakeMessage"] and h["statusMessage"] == "mine", h
+h = hs[0]; t = int(sys.argv[3])
+assert h["command"] == "bash " + sys.argv[2] + "/idle-autosave.sh --timeout " + str(t), h["command"]
+assert h["async"] is True and h["asyncRewake"] is True and h["timeout"] == t, h
+assert h["rewakeMessage"], h
+assert eval(sys.argv[4]), h
 assert sum("finalize-check.sh" in x["command"] for g in s["hooks"]["Stop"] for x in g["hooks"]) == 1
 PY
-then ok "a hand-written idle-autosave entry is repointed and given async/asyncRewake/timeout/rewakeMessage, keeping its own keys"
-else no "the idle-autosave Stop entry was not wired with its async fields: $(printf '%s' "$_iout1" | tail -3)"; fi
+}
+idle_setup handwritten '' '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "bash /old/idle-autosave.sh", "statusMessage": "mine"}]}]}}'
+idle_entry_is 3600 'h["statusMessage"] == "mine"' \
+  && ok "a hand-written idle-autosave entry is repointed and given async/asyncRewake/timeout/rewakeMessage, keeping its own keys" \
+  || no "the idle-autosave Stop entry was not wired with its async fields: $(printf '%s' "$_iout1" | tail -3)"
 printf '%s' "$_iout2" | grep -q 'already wired' \
   && ok "re-running --wire-claude after the idle-autosave wiring changes nothing" \
   || no "second --wire-claude run was not a no-op: $(printf '%s' "$_iout2" | tail -3)"
+
+idle_setup raised-delay 'QQ_IDLE_AUTOSAVE_DELAY=5000' ''
+idle_entry_is 5600 && ok "a configured DELAY 5000 (POLL 60) is wired with timeout 5600, the hook's --required-timeout" \
+  || no "DELAY 5000 was not given its timeout: $(printf '%s' "$_iout1" | grep -i idle | tail -3)"
+
+idle_setup kept-higher 'QQ_IDLE_AUTOSAVE_DELAY=5000' \
+  "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"bash $ENGINE/idle-autosave.sh\", \"timeout\": 7200}]}]}}"
+idle_entry_is 7200 && ok "an operator's timeout above what DELAY needs (7200 > 5600) is kept, not reset to 3600" \
+  || no "a raised timeout was not kept: $(printf '%s' "$_iout1" | grep -i idle | tail -3)"
+printf '%s' "$_iout2" | grep -q 'already wired' && printf '%s' "$_iout2" | grep -q 'timeout 7200 kept' \
+  && ok "the re-run keeps it, changes nothing, and says it kept it" || no "re-run with a kept timeout: $(printf '%s' "$_iout2" | tail -3)"
+
+idle_setup raised-from-legacy 'QQ_IDLE_AUTOSAVE_DELAY=5000' \
+  "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"bash $ENGINE/idle-autosave.sh\", \"timeout\": 3600}]}]}}"
+idle_entry_is 5600 && printf '%s' "$_iout1" | grep -q 'timeout 3600 → 5600' \
+  && ok "a legacy 3600 below what DELAY 5000 needs is raised to 5600, and setup says so" \
+  || no "a too-low timeout was not raised: $(printf '%s' "$_iout1" | grep -i idle | tail -3)"
+
+idle_setup refused 'QQ_IDLE_AUTOSAVE_DELAY=3000s' ''
+idle_entry_is 3600 && printf '%s' "$_iout1" | grep -q "✗ idle-autosave: qq: config value refused: QQ_IDLE_AUTOSAVE_DELAY: '3000s'" \
+  && ok "a DELAY the hook refuses (3000s) is named in setup's output; the entry gets the default timeout" \
+  || no "a refused DELAY was not reported by setup: $(printf '%s' "$_iout1" | tail -4)"
 
 printf -- '----- %d passed, %d failed -----\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

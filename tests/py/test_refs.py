@@ -32,6 +32,8 @@ from quintessence import refs as r
 from quintessence import write as w
 from quintessence.config import Config
 from quintessence.store import Store
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 def make_store(base: str, **overrides) -> Store:
@@ -1360,8 +1362,8 @@ class TestWriteVerbIntegration(unittest.TestCase):
         gone = os.path.join(self.tmp, "vanished.md")
         with captured_stderr() as buf:
             out = w.update(self.store, "T", f"shipped {gone} tonight\n")
-        self.assertIn("T.md committed + mirrored", out)
-        self.assertIn("born stale", buf.getvalue())
+        self.assertIn("T.md committed + mirrored", unrooted(out))
+        self.assertIn("born stale", unrooted(buf.getvalue()))
         recs = read_records(self.store)
         self.assertEqual([(x["head"], x["status"]) for x in recs],
                           [("T", "missing-at-write")])

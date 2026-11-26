@@ -105,7 +105,17 @@ timeout 600 "$CLAUDE" --allowedTools "$AUDIT_TOOLS" --model "$MODEL" -p "$(cat "
   || log "claude exited non-zero (rc=$?)"
 
 if [ -f "$TMPF" ]; then
-  sed '/^[[:space:]]*$/d' "$TMPF" | findings_set_section AUDIT
+  # The write's status is read: findings_set_section refuses a QQ_LOCK_WAIT the reader refuses
+  # (status 3, its line already on stderr) and gives up on a lock it could not get. Either way the
+  # findings did not land, so this run is not "done": the baseline stays, the agent's file stays
+  # where it is for the operator, and the status is this script's.
+  sed '/^[[:space:]]*$/d' "$TMPF" | findings_set_section AUDIT; wrc=$?
+  if [ "$wrc" -ne 0 ]; then
+    echo "audit: FAILED — the findings could not be written to the AUDIT section (exit $wrc); they are in $TMPF; baseline unchanged (will retry next fire)"
+    log "audit FAILED: findings write exited $wrc; baseline NOT advanced"
+    rm -f "$curman"
+    exit "$wrc"
+  fi
   cnt=$(grep -c . "$TMPF" 2>/dev/null || echo 0)
   echo "audit: done — $cnt finding(s) written to AUDIT section"
   log "audit complete: $cnt finding(s)"

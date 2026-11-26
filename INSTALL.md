@@ -19,7 +19,7 @@ export QQ_STATE_DIR=~/.local/state/quintessence # runtime state (activity log, p
                                                 #   refs) — independent of QUINTESSENCE_DIR; pin
                                                 #   it too for a fully isolated/sandboxed install
 qq init
-qq doctor                                      # should be all-green for required deps
+qq doctor                                      # should be all-green: required deps and config values
 ```
 
 Semantic recall is optional. For it, run [Ollama](https://ollama.com) and
@@ -28,6 +28,12 @@ it the store works fully; `qq search` degrades to keyword matching and says so. 
 cited answers are a separate, additional dependency: a chat-capable completion endpoint, set
 via `QQ_ASK_ENDPOINTS` (see CONFIG.md). Unset, `ask` returns raw retrieval with a hint.
 `qq doctor` reports the state of both.
+
+`qq search` is fast with numpy installed for the `python3` that runs qq (`python3 -m pip install
+numpy`, or your distribution's `python3-numpy`): it scores the embedding store with one
+matrix-vector product, under a second on a corpus of 35,000 chunks. numpy is optional. Without it,
+search reads the same store and ranks the same way in pure Python, several times slower, and
+nothing else in qq needs it.
 
 ## 2. Claude Code integration (recommended)
 
@@ -52,7 +58,9 @@ commit only; pushing to an off-box mirror is a deployment-specific extension you
 store, or nothing to commit); `precompact-nudge.sh` always emits its nudge, which is additive
 rather than silent.
 
-- **Marketplace** (this repo ships `.claude-plugin/marketplace.json`):
+- **Marketplace** (this repo ships `.claude-plugin/marketplace.json`): on Claude Code 2.1.275
+  or later, `/plugin install quintessence --marketplace lakofsth/quintessence` adds the
+  marketplace and installs in one step. On an earlier version, or from your own fork:
   `/plugin marketplace add <your-repo-url>` then `/plugin install quintessence@quintessence`.
 - **Local, no marketplace:** drop the repo into a Claude Code skills directory
   (e.g. `~/.claude/skills/quintessence`); it loads next session as `quintessence@skills-dir`.
@@ -107,7 +115,7 @@ seams](#optional-local-seams-personalize-without-forking):
     ],
     "Stop": [
       { "hooks": [ { "type": "command", "command": "<QQ_HOME>/finalize-check.sh" } ] },
-      { "hooks": [ { "type": "command", "command": "<QQ_HOME>/idle-autosave.sh",
+      { "hooks": [ { "type": "command", "command": "<QQ_HOME>/idle-autosave.sh --timeout 3600",
         "timeout": 3600, "async": true, "asyncRewake": true,
         "rewakeMessage": "Idle-checkpoint (auto):" } ] }
     ]
@@ -132,13 +140,26 @@ background timer for that session. If the session's transcript then stays contin
 since its last checkpoint, the hook exits 2 and the session is woken with a short instruction to
 capture its synthesis into a HEAD (`qq update` / `qq finalize`) while its context is still in view
 and the prompt cache is still warm. It never wakes a session with nothing new to save, and a
-woken turn adds no genuine activity, so it cannot loop. A newer arm supersedes the older timer of
+woken turn adds no genuine activity — its delivery is not a prompt, and neither is the result of
+anything it reads before deciding — so it cannot loop. A newer arm supersedes the older timer of
 the same session (by stored PID); sessions do not interfere with each other.
 
 Why 3000 s and not the 3600 s cache TTL: Claude Code's idle compaction fired at 54m19s–55m24s of
 quiet in all 24 measured records (2026-10-23), and its transcript write resets this hook's quiet
-clock, so a 3300 s delay lost that race 22 of 24 times. The hook entry's `timeout` (3600) must
-stay above the delay. Knobs, all registered in [CONFIG.md](CONFIG.md): `QQ_IDLE_AUTOSAVE_DELAY`,
+clock, so a 3300 s delay lost that race 22 of 24 times.
+
+The hook entry's `timeout` must hold the delay plus one poll, and the hook is told its timeout by
+the same number on its command line (`idle-autosave.sh --timeout N`). `setup.sh --wire-claude`
+writes both as `QQ_IDLE_AUTOSAVE_DELAY + QQ_IDLE_AUTOSAVE_POLL + 540` (3600 at the defaults),
+raises a lower one, keeps a higher one you set, and says which; re-run it after changing either
+key. The plugin's entry is fixed at 3600, so under the plugin the delay plus the poll may be at
+most 3540. A transcript write late in the quiet stretch that is not a turn (no new Stop) cannot
+push the wake past the timeout: the hook fires at its own deadline instead, unless a turn has begun
+since, whose Stop re-arms it. A setting the hook cannot honour — a delay or poll that is not whole
+seconds (`3000s`, `50m`), a poll of 0, or a delay too long for the timeout — is refused: nothing is
+armed, the session is woken once with the reason, and setup.sh prints it too.
+
+Knobs, all registered in [CONFIG.md](CONFIG.md): `QQ_IDLE_AUTOSAVE_DELAY`,
 `QQ_IDLE_AUTOSAVE_POLL`, `QQ_IDLE_AUTOSAVE_STATE`, and `QQ_IDLE_AUTOSAVE_DISABLE=1` to turn it off.
 Set in the config file (`qq config set QQ_IDLE_AUTOSAVE_DISABLE 1`), the switch takes effect
 mid-session: an armed timer re-reads it on every poll and stands down, so it does not wake the

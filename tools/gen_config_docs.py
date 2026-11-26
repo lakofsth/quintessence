@@ -25,6 +25,7 @@ import argparse
 import difflib
 import os
 import sys
+import tempfile
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ENGINE = os.path.dirname(_HERE)
@@ -85,6 +86,17 @@ The three boolean types in the Type column differ in what counts as true:
 `bool_truthy_exact_one` is true only when set to exactly `1`; `bool_default_true_falsy_zero`
 is true unless set to exactly `0` (unset means true); `bool_truthy_nonempty` is true when set
 to any non-empty value.
+
+The numeric types each have one grammar. `int` is ASCII digits `0-9`. `float` is an ASCII
+decimal: digits with an optional fraction (`0.35`, `.5`, `5.`) and an optional exponent
+(`3.5e-1`), and it must be finite. A key whose type reads `(signed)` also takes one leading `-`,
+because its reader gives a negative value a meaning. No other spelling is read: not `+`, not `_`
+digit separators, not surrounding whitespace, not non-ASCII digits, not `nan` or `inf`. A value
+outside the grammar is refused, and the error names the key, where the value came from (the
+environment, the config file, or an override) and what is wrong with it. `qq config set` refuses
+such a value and writes nothing; `qq doctor` lists each one as an ✗ and exits 1; any other verb
+that reads it stops with that one line on stderr and exit status 3. The shell scripts read their
+numeric keys with the same grammar.
 """
 
 
@@ -95,9 +107,36 @@ def render() -> str:
     for kd in KEYS:
         default = _escape_cell(_portable_default(kd))
         description = _escape_cell(kd.description)
-        lines.append(f"| `{kd.name}` | `{kd.type}` | {default} | {kd.scope} | {description} |")
+        type_cell = f"`{kd.type}` (signed)" if kd.signed else f"`{kd.type}`"
+        lines.append(f"| `{kd.name}` | {type_cell} | {default} | {kd.scope} | {description} |")
     lines.append("")
     return "\n".join(lines)
+
+
+def _write_atomic(path: str, text: str) -> None:
+    """Replace `path` with `text` whole or not at all: same-directory temp, fsync, os.replace;
+    the temp is removed if anything fails. Follows a symlink so the link itself survives."""
+    target = os.path.realpath(path)
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(target) + ".", suffix=".tmp",
+                               dir=os.path.dirname(target))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(target):
+            os.chmod(tmp, os.stat(target).st_mode & 0o7777)
+        else:
+            umask = os.umask(0)
+            os.umask(umask)
+            os.chmod(tmp, 0o666 & ~umask)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def main(argv=None) -> int:
@@ -127,8 +166,9 @@ def main(argv=None) -> int:
         return 0
 
     if args.write:
-        with open(args.write, "w") as f:
-            f.write(rendered)
+        # Temp in the same directory, fsync, os.replace: a full disk or file-size limit
+        # mid-write leaves the old CONFIG.md intact (never a truncated one).
+        _write_atomic(args.write, rendered)
         print(f"gen_config_docs: wrote {args.write}")
         return 0
 

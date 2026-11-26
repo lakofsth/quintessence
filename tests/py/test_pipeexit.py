@@ -26,6 +26,8 @@ import unittest
 ENGINE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _treefiles  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 def _main_block(tree):
@@ -209,7 +211,7 @@ class TestRunUnderAClosedReader(unittest.TestCase):
                 code, err = self._run(body, "cat >/dev/null")
                 self.assertEqual(code, _EXPECTED_WITH_A_FULL_READER[name])
                 if name == "near-write-raise":
-                    self.assertIn("ValueError: boom", err)
+                    self.assertIn("ValueError: boom", unrooted(err))
                 else:
                     self.assertEqual(err, "")
 

@@ -26,6 +26,8 @@ sys.path.insert(0, ENGINE)
 
 from quintessence.atomicio import (atomic_write, atomic_write_json, atomic_write_lines,
                                    atomic_write_text, resolve_for_write)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 ASSURANCE_MD = os.path.join(ENGINE, "ASSURANCE.md")
 
@@ -831,7 +833,7 @@ class TestReviewFindings(unittest.TestCase):
         self.assertEqual(ctx.exception.errno, errno.ENAMETOOLONG)
         message = str(ctx.exception)
         for number in (str(mod._TEMP_NAME_OVERHEAD), str(edge + 1), str(limit), str(edge)):
-            self.assertIn(number, message,
+            self.assertIn(number, unrooted(message),
                           f"the refusal must name the budget it enforces — {number} is missing "
                           f"from {message!r}, and an operator cannot act on 'File name too long' "
                           f"for a path they did not write")
@@ -1089,7 +1091,7 @@ class TestReviewFindings(unittest.TestCase):
         shallow = self._p("g" * (name_max - mod._TEMP_NAME_OVERHEAD + 1))
         with self.assertRaises(mod.NameTooLong) as ctx:
             atomic_write_text(shallow, "x")
-        self.assertIn("temp-name room", str(ctx.exception),
+        self.assertIn("temp-name room", unrooted(str(ctx.exception)),
                       "a genuinely over-long BASENAME must still get the budget arithmetic — "
                       "a helper that answered None to everything would pass the assertions above")
 
@@ -1139,10 +1141,10 @@ class TestReviewFindings(unittest.TestCase):
                 atomic_write_text(too_long, "x")
         line = err.getvalue()
         self.assertEqual(line.count("\n"), 1, f"one line, not a stack trace: {line!r}")
-        self.assertIn("orphan-ages sidecar", line, "the message must name what was not written")
+        self.assertIn("orphan-ages sidecar", unrooted(line), "the message must name what was not written")
         self.assertIn(too_long, line, "and which file")
         for number in (str(mod._TEMP_NAME_OVERHEAD), str(edge + 1), str(limit), str(edge)):
-            self.assertIn(number, line,
+            self.assertIn(number, unrooted(line),
                           f"the warning must carry the primitive's arithmetic — {number} is "
                           f"missing from {line!r}")
 

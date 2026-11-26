@@ -22,6 +22,8 @@ from quintessence import procprobe as pp
 from quintessence.config import Config
 from quintessence.findings import FindingsFile, parse_line
 from quintessence.store import Store
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _scratchroot import unrooted  # noqa: E402  (tests/INVARIANTS.md a-test-oracle-over-paths-does-not-read-the-scratch-directory-name)
 
 
 def make_config(base: str, **overrides) -> Config:
@@ -192,7 +194,7 @@ class TestFindingsChannel(ProbeHarness):
         with open(path, encoding="utf-8") as fh:
             ff = FindingsFile.parse(fh.read())
         self.assertEqual(len(ff.get_section("PROC")), 1)
-        self.assertIn("PROC drift", ff.render())
+        self.assertIn("PROC drift", unrooted(ff.render()))
         # existing sections survive the PROC write
         self.assertIn("TIER1", ff.sections)
         # ... and a clean probe run EMPTIES the section (auto-resolve = the restart cleared it)
