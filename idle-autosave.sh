@@ -202,14 +202,25 @@ stampf="$STATE/armstamp-$sid"   # epoch of last arm (to detect checkpoints since
 # when its content is a string or holds a block that is not a tool_result (a prompt sent with an
 # attachment is an array with a `text` block, and is activity).
 # One boolean PER RECORD (not per line): rewake content is multi-line, so a line-based grep would
-# miscount it as many genuine turns. contains() tests the whole record's content at once.
+# miscount it as many genuine turns. contains() tests the record's prompt parts at once.
+# RECORD KIND, ONE PREDICATE: every reader below that classifies a transcript record by its content
+# reads it through RECORD_KIND's parts() — the content's string, or its top-level blocks that are
+# not tool_result — so text a tool QUOTED (a `cat` or `grep` of this hook prints the wake sentence,
+# the wrappers and `qq update`) is never taken for a prompt, a checkpoint or a wake delivery.
+# A record is a prompt when it has a part (actcount); a wake is a user record whose parts hold the
+# wake text (recovered_baseline); a checkpoint is a tool_use among the parts (own_checkpoints).
+# INVARIANTS.md: every-idle-autosave-transcript-reader-applies-one-record-kind-predicate.
+RECORD_KIND='def parts: (.message.content // null) as $c
+  | if ($c|type)=="string" then [$c]
+    elif ($c|type)=="array" then [$c[] | select((.type? // "") != "tool_result")]
+    else [] end;'
 # actcount [UNTIL] — with an epoch, only records stamped at or before it count (a record with no
 # readable timestamp does not: the recovered baseline then errs low, toward one wake more).
-actcount(){ jq -r --argjson until "${1:-null}" 'select(.type=="user")
+actcount(){ jq -r --argjson until "${1:-null}" "$RECORD_KIND"'select(.type=="user")
   | select($until == null or ((((.timestamp // "") | sub("\\.[0-9]+Z$";"Z") | fromdateiso8601?) // null) as $e | $e != null and $e <= $until))
-  | .message.content as $c
-  | (if ($c|type)=="array" then any($c[]; (.type? // "") != "tool_result") else true end)
-    and (($c|tostring) | (contains("Stop hook feedback") or contains("<command-name>") or contains("<command-message>") or contains("<local-command-caveat>")) | not)' "$tpath" 2>/dev/null | grep -c '^true$'; }
+  | parts as $p
+  | ($p | length > 0)
+    and (($p|tostring) | (contains("Stop hook feedback") or contains("<command-name>") or contains("<command-message>") or contains("<local-command-caveat>")) | not)' "$tpath" 2>/dev/null | grep -c '^true$'; }
 mtime(){ stat -c %Y "$tpath" 2>/dev/null || echo 0; }
 
 # own_checkpoints SINCE — the epochs of THIS SESSION's checkpoints (qq writes in ITS OWN transcript)
@@ -232,11 +243,11 @@ own_checkpoints(){
   # resume_brief/…) do NOT count — nor does a command that merely mentions a write verb in a quoted
   # arg / grep pattern / heredoc (why qq is anchored to command position, not a bare substring).
   local WV="(${WRITE_VERBS// /|})" out
-  out=$(jq -r --argjson since "$1" --arg wv "$WRITE_VERBS" '
+  out=$(jq -r --argjson since "$1" --arg wv "$WRITE_VERBS" "$RECORD_KIND"'
     ($wv | split(" ")) as $W
     | ((.timestamp // "") | (sub("\\.[0-9]+Z$";"Z")) | fromdateiso8601?) as $e
     | select($e != null and $e > $since)
-    | (.message.content // empty) | (if type=="array" then .[] else empty end)
+    | parts[] | objects
     | select(.type? == "tool_use")
     | (.name // "") as $n
     | if $n=="Bash" then "B\t" + (($e|tostring) + ";" + (.input.command // "") | tojson)
@@ -273,8 +284,9 @@ own_checkpoints(){
 }
 own_checkpoint_since(){ [ -n "$(own_checkpoints "$1")" ] && echo yes; }
 
-# The words this hook's own wake message (FIRE, below) carries; a user-type record holding them is
-# the delivery of one of its wakes. tests/test-idle-autosave-timer-settings.sh (4) builds its
+# The words this hook's own wake message (FIRE, below) carries; a user-type record whose prompt
+# parts (RECORD_KIND) hold them is the delivery of one of its wakes — a tool_result quoting them
+# (a read of this file) is not. tests/test-idle-autosave-timer-settings.sh (4) builds its
 # delivery records from the text a real fire writes, so a reworded message turns it red.
 WAKE_MARK='You were auto-woken because this session has gone quiet'
 # recovered_baseline — the activity count as of this session's last own checkpoint or own wake
@@ -283,7 +295,7 @@ WAKE_MARK='You were auto-woken because this session has gone quiet'
 recovered_baseline(){
   local b n
   b=$( { own_checkpoints 0
-         jq -r --arg m "$WAKE_MARK" 'select(.type=="user") | select((.message.content | tostring) | contains($m))
+         jq -r --arg m "$WAKE_MARK" "$RECORD_KIND"'select(.type=="user") | select(parts | tostring | contains($m))
            | ((.timestamp // "") | sub("\\.[0-9]+Z$";"Z") | fromdateiso8601?) // empty' "$tpath" 2>/dev/null
        } | grep -E '^[0-9]+$' | sort -n | tail -1)
   [ -n "$b" ] || { echo 0; return; }

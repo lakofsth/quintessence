@@ -1702,3 +1702,66 @@ endpoint the key does not also name exactly (Ask uses that exact entry; the slas
 - Pin: `tests/py/test_admin.py::TestDoctorNamesUnmatchedAskEntries`, red at the base (doctor silent
   on `http://127.0.0.1:8090/=1` against endpoint `http://127.0.0.1:8090`). Mutation: dropping the
   doctor call, or making the helper skip either key, goes red.
+
+## `every-idle-autosave-transcript-reader-applies-one-record-kind-predicate`
+
+**Every reader of the session transcript in `idle-autosave.sh` that classifies a record by its
+content applies the same record-kind predicate `actcount` applies, so text inside a tool_result is
+never taken for a prompt, a checkpoint or a wake delivery.**
+
+*Instance that earned it* (ledger D1633, fix-review 20261127T081439Z finding 1, probe P12m, ported
+from a sibling hook): `recovered_baseline` counted any user-type record whose content held `WAKE_MARK`
+as a wake delivery. A tool_result is a user-type record, and a `cat`/`grep`/Read of the hook or its
+tests quotes the wake sentence, so a first turn that read them armed with baseline equal to its
+prompt count and was never woken to checkpoint. `actcount` already excluded tool_result records;
+the matcher did not. This narrows the wake clause of
+`an-idle-session-is-woken-once-per-stretch-of-new-work-and-never-by-its-own-checkpoint`'s site
+derivation ("a user record holding `WAKE_MARK`"), which this append-only register leaves as written:
+read it as "a user record whose prompt parts hold `WAKE_MARK`".
+
+- Site derivation: the predicate is `RECORD_KIND`'s jq `def parts`, a record's string content or its
+  top-level blocks that are not `tool_result`. Its readers are every jq program in the hook that
+  reads record content: `actcount` (a prompt has a part, and its parts hold no delivery/scaffolding
+  wrapper), `own_checkpoints` (a `tool_use` among the parts) and `recovered_baseline`'s wake matcher
+  (a user record whose parts hold `WAKE_MARK`). `.message.content` is read only inside the def. Out
+  of the class: the deadline's turn-begun test (`any(inputs; .type? == "user")`) reads the record
+  type only, deliberately: any user record past the arm, a tool_result included, is a turn whose
+  Stop re-arms. `mtime`/`wc -l` read no content, and the stdin `jq` reads the hook's input, not the
+  transcript.
+- Checks: `tests/test-idle-autosave-wake-recovery-record-kind.sh`. (Q) a tool_result quoting the
+  wake text (the hook's own source, string or text-block content, the `Stop hook feedback` wrapper
+  too) does not recover the baseline, on a first arm and after a checkpoint. (M) a prompt beside a
+  tool_result quoting the wake or wrapper text is a prompt. (C) controls: a real delivery (string or
+  text-block content), a delivery followed by the woken turn's reads, and a real checkpoint still
+  recover it, and a prompt after a delivery still wakes. (D) the derivation itself: a walk over the
+  hook's jq programs, which must find at least three content readers, all through `RECORD_KIND`, and
+  no raw `.message.content` elsewhere. At c626156, (Q), (M) and (D) are red (7 rows). These
+  mutations each go red: the matcher reading whole content, recovery ignoring every wake, `parts`
+  keeping tool_result blocks, the actcount wrapper test reading whole content, `own_checkpoints` or
+  any reader leaving the predicate (only (D) catches `own_checkpoints`: its old form was
+  behaviour-equivalent, a top-level `tool_use` is never inside a tool_result block), and a reader
+  dropping the def.
+- Not covered: mixed tool_result+text user records have not been observed in real transcripts
+  (ledger N6), so (M) is built from the documented shape. A delivery is still recognised by its
+  words, not by the asyncRewake wrapper, so a user who pastes the wake sentence into a prompt
+  recovers the baseline there (as before).
+
+## `every-tests-py-module-runs-under-plain-unittest`
+
+**Every `tests/py/test_*.py` module imports under a python with no pytest, and every test in it is a
+`unittest.TestCase` method that `unittest discover` collects.**
+
+`tests/test-py.sh` runs the directory with `python3 -m unittest discover`. That makes it the runner
+for `tests/run.sh`, the cold install's self-check, and CI's `test` and `cold-install` jobs, none
+of which installs pytest. A module that imports pytest fails to import there. A module-level
+`def test_*` imports, is never collected, and its checks pass by not running. Both were met at
+the 0.17.0 release (27 Nov 2026): `test_file_object_named_certify.py` imported pytest and held only
+module-level tests. GitHub CI went red on the import, and on a box with pytest installed the module
+ran 0 tests while every gate read green. Only CI's `python-tests` job (pytest) ran it.
+
+- Site derivation: every `test_*.py` in `tests/py`, by glob, parsed with `ast`. `conftest.py` is
+  pytest's own file and is out of the class.
+- Pin: `tests/py/test_suite_runs_under_unittest.py`, red at e5850b6 (one pytest import and four
+  module-level tests in `test_file_object_named_certify.py`). Its detector is pinned on known
+  shapes. Mutation: after the conversion to `TestCase`, making `_is_file_opener` blind to a bare
+  `open` turns 6 subtests red under unittest, where before the conversion it would have run 0.

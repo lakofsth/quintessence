@@ -7,6 +7,30 @@ Changes that ask something of you, newest first. Everything else is in the commi
 is for the things you would want to know before or just after pulling. Each section is dated by
 the day it reached `main`. From 0.16.0 on, a release also carries a version and a `vX.Y.Z` tag.
 
+## 0.17.1 — 2026-11-27 — an idle session is woken even after reading the hook, and a suite that runs where CI runs it
+
+### What changed
+
+- **The idle-autosave hook no longer mistakes a quoted wake for a real one.** When a session
+  first arms, the hook looks back through the transcript for its last wake delivery, and it took
+  any user-type record holding the wake sentence for one. A tool result is a user-type record, so
+  a session whose first turn read `idle-autosave.sh` or its tests (a `cat`, a `grep`) armed as if
+  it had just been woken, and was never woken to checkpoint. Every transcript reader in the hook
+  now reads record content through one predicate that skips tool results. Real deliveries and
+  checkpoints still recover the baseline as before.
+- **The test suite runs under plain `unittest`, where `tests/run.sh` and CI run it.** One module
+  added in 0.17.0 imported pytest. On a python without pytest that was an import error, which
+  turned 0.17.0's CI red. Where pytest was installed, the module imported but ran no tests, because
+  they were module-level functions `unittest` does not collect. Its tests are now `TestCase`
+  methods, and a new check refuses any `tests/py` module that imports pytest or holds tests
+  `unittest` would not collect.
+- **One idle-autosave waiter check no longer depends on a fast runner.** It held a setting for a
+  single poll interval, and a slow runner could miss that poll. It now holds it for three.
+
+### What it asks of you
+
+Nothing. Pull, or update the plugin.
+
 ## 0.17.0 — 2026-11-26 — `qq search` in under a second, store files closed to other accounts, config refusals that say why
 
 ### What changed

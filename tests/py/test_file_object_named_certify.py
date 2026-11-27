@@ -26,8 +26,7 @@ as clean.
 import ast
 import os
 import pathlib
-
-import pytest
+import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PKG = ROOT / "quintessence"
@@ -77,55 +76,62 @@ def _package_files():
 
 # --- the detector, on sources whose answer is known ------------------------------------------
 
-@pytest.mark.parametrize("src", [
-    "open(p).read()",
-    "open(p, 'rb').readline().strip()",
-    "io.open(p).read()",
-    "os.fdopen(fd, 'w').write(s)",
-    "pathlib.Path(p).open().read()",
-    "self.path.open('rb').read()",
-    "gzip.open(p).read()",
-])
-def test_detector_sees_receiver(src):
-    assert [d for _, d, _ in violations(src)] == ["receiver"], src
+class Detector(unittest.TestCase):
+    def test_detector_sees_receiver(self):
+        for src in [
+            "open(p).read()",
+            "open(p, 'rb').readline().strip()",
+            "io.open(p).read()",
+            "os.fdopen(fd, 'w').write(s)",
+            "pathlib.Path(p).open().read()",
+            "self.path.open('rb').read()",
+            "gzip.open(p).read()",
+        ]:
+            with self.subTest(src=src):
+                self.assertTrue([d for _, d, _ in violations(src)] == ["receiver"], src)
 
+    def test_detector_sees_argument(self):
+        for src in [
+            "json.load(open(p))",
+            "json.load(fp=open(p))",
+            "f(*[x], open(p))",
+            "f(io.open(p, encoding='utf-8'))",
+            "csv.reader(os.fdopen(fd))",
+            "list(Path(p).open())",
+            "stack.enter_context(open(p))",
+        ]:
+            with self.subTest(src=src):
+                self.assertTrue("argument" in [d for _, d, _ in violations(src)], src)
 
-@pytest.mark.parametrize("src", [
-    "json.load(open(p))",
-    "json.load(fp=open(p))",
-    "f(*[x], open(p))",
-    "f(io.open(p, encoding='utf-8'))",
-    "csv.reader(os.fdopen(fd))",
-    "list(Path(p).open())",
-    "stack.enter_context(open(p))",
-])
-def test_detector_sees_argument(src):
-    assert "argument" in [d for _, d, _ in violations(src)], src
-
-
-@pytest.mark.parametrize("src", [
-    "with open(p) as fh:\n    fh.read()",
-    "fh = open(p)\ntry:\n    fh.read()\nfinally:\n    fh.close()",
-    "fd = os.open(p, os.O_RDONLY)\nos.close(fd)",
-    "f(os.open(p, os.O_RDONLY))",
-    "os.open(p, 0).bit_length()",
-    "with os.fdopen(fd, 'w') as fh:\n    fh.write(s)",
-    "return_value = Path(p).read_text()",
-    "urllib.request.urlopen(u)",
-])
-def test_detector_passes_named_or_non_file(src):
-    assert violations(src) == [], src
+    def test_detector_passes_named_or_non_file(self):
+        for src in [
+            "with open(p) as fh:\n    fh.read()",
+            "fh = open(p)\ntry:\n    fh.read()\nfinally:\n    fh.close()",
+            "fd = os.open(p, os.O_RDONLY)\nos.close(fd)",
+            "f(os.open(p, os.O_RDONLY))",
+            "os.open(p, 0).bit_length()",
+            "with os.fdopen(fd, 'w') as fh:\n    fh.write(s)",
+            "return_value = Path(p).read_text()",
+            "urllib.request.urlopen(u)",
+        ]:
+            with self.subTest(src=src):
+                self.assertTrue(violations(src) == [], src)
 
 
 # --- the package ------------------------------------------------------------------------------
 
-def test_no_unnamed_file_object_in_package():
-    found = []
-    for path in _package_files():
-        rel = path.relative_to(ROOT)
-        for lineno, direction, snippet in violations(path.read_text(encoding="utf-8"), str(rel)):
-            found.append(f"{rel}:{lineno}: {direction}: {snippet}")
-    assert not found, (
-        "file object opened without a name to close it (receiver of a method call, or "
-        "argument of another call):\n  " + "\n  ".join(found)
-    )
+class Package(unittest.TestCase):
+    def test_no_unnamed_file_object_in_package(self):
+        found = []
+        for path in _package_files():
+            rel = path.relative_to(ROOT)
+            for lineno, direction, snippet in violations(path.read_text(encoding="utf-8"), str(rel)):
+                found.append(f"{rel}:{lineno}: {direction}: {snippet}")
+        self.assertFalse(found, (
+            "file object opened without a name to close it (receiver of a method call, or "
+            "argument of another call):\n  " + "\n  ".join(found)
+        ))
+
+
+if __name__ == "__main__":
+    unittest.main()

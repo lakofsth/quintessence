@@ -7,7 +7,7 @@
       "name": "quintessence",
       "source": "./",
       "description": "Session-continuity store for AI agents: durable per-topic HEADs + journal, semantic recall, and a consistency checker. Bundles the write-path hooks and the /quintessence and /wrap skills.",
-      "version": "0.17.0",
+      "version": "0.17.1",
       "author": { "name": "Thomas Lakofski" },
       "category": "productivity"
     }

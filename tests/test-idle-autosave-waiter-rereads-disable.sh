@@ -111,7 +111,9 @@ arm; printf '#QQ_IDLE_AUTOSAVE_DISABLE=1\n' > "$CFG"; expect_fire "(d) a comment
 arm QQ_IDLE_AUTOSAVE_DISABLE=0; flip 1; expect_fire "(e) env 0 over file 1: the key does not resolve to 1, the waiter still fires"
 
 # (f) once resolved 1, never exit 2: flip 0→1→0 while the waiter polls → stood down for good.
-arm; sleep 1; flip 1; sleep 1; flip 0; expect_standdown "(f) flip 1 then back to 0: having resolved 1, the waiter never exits 2" 7
+# The 1 is held for 3 s, three POLLs: held for one, a slow runner could take no poll inside it and
+# the waiter, never seeing 1, fired correctly (GitHub CI at 0.17.0, 27 Nov 2026).
+arm; sleep 1; flip 1; sleep 3; flip 0; expect_standdown "(f) flip 1 then back to 0: having resolved 1, the waiter never exits 2" 7
 
 printf -- '----- %d passed, %d failed -----\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
